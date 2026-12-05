@@ -817,7 +817,7 @@ pub async fn build_multimodal_pipeline(
     .with_encoder_cache_memory_bytes(builder.encoder_cache_memory_bytes)
     .build(builder.loader_type.clone());
 
-    let device = resolve_device(builder.force_cpu, None)?;
+    let device = resolve_device(builder.force_cpu, builder.device.clone())?;
     builder.paged_attn_cfg = reserve_external_mtp_memory_with_runtime(
         builder.paged_attn_cfg,
         builder.mtp_config.as_ref(),
