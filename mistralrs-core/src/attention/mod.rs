@@ -828,6 +828,48 @@ mod tests {
         assert_close(&out, &expected)
     }
 
+    // Logits 64 + 0.25 i sit between BF16 steps (0.5 near 64): a BF16 score would round them
+    // by 0.25 and move the weighted mean of v by about 3%.
+    #[test]
+    fn bf16_scores_keep_f32_precision_on_the_eager_path() -> CandleResult<()> {
+        let n = 8;
+        let q = Tensor::new(&[8f32, 1.0], &Device::Cpu)?.reshape((1, 1, 1, 2))?;
+        let k = (0..n)
+            .flat_map(|i| [8.0, 0.25 * i as f32])
+            .collect::<Vec<_>>();
+        let k = Tensor::from_vec(k, (1, 1, n, 2), &Device::Cpu)?;
+        let v = (0..n).flat_map(|i| [i as f32, 1.0]).collect::<Vec<_>>();
+        let v = Tensor::from_vec(v, (1, 1, n, 2), &Device::Cpu)?;
+        let sdpa_params = SdpaParams {
+            n_kv_groups: 1,
+            softcap: None,
+            softmax_scale: 1.0,
+            sliding_window: None,
+            sinks: None,
+        };
+
+        let bf16 = |t: &Tensor| t.to_dtype(DType::BF16);
+        let out = Sdpa.run_attention_noflash(
+            &bf16(&q)?,
+            &bf16(&k)?,
+            &bf16(&v)?,
+            None,
+            &sdpa_params,
+            false,
+        )?;
+        let expected = Sdpa.run_attention_noflash(&q, &k, &v, None, &sdpa_params, false)?;
+
+        let out = out.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let expected = expected.flatten_all()?.to_vec1::<f32>()?;
+        for (got, want) in out.iter().zip(&expected) {
+            assert!(
+                (got - want).abs() / (1.0 + want.abs()) < 1e-2,
+                "{got} != {want}"
+            );
+        }
+        Ok(())
+    }
+
     #[cfg(any(
         feature = "flash-attn",
         feature = "flash-attn-v3",
