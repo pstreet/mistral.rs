@@ -223,17 +223,29 @@ fn build_rocm() {
     }
 
     // CK flash attention: compile .cpp files with -std=c++20 and CK include path.
+    // The generated instances specialize ck_tile::gfx115_t, so other targets skip them;
+    // only the flash-attn feature dispatches to them (kernels resolve at call time).
     let ck_dir = "src/rocm_ck_flash_attn";
-    let ck_sources: Vec<String> = std::fs::read_dir(ck_dir)
-        .expect("failed to read ck_flash_attn dir")
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            e.path()
-                .extension()
-                .is_some_and(|ext| ext == "cpp" || ext == "cu")
-        })
-        .map(|e| e.path().to_string_lossy().into_owned())
-        .collect();
+    let ck_fits_arch = arch.starts_with("gfx115");
+    if !ck_fits_arch && std::env::var_os("CARGO_FEATURE_FLASH_ATTN").is_some() {
+        panic!(
+            "the CK flash attention instances target gfx115x; build {arch} without the flash-attn feature"
+        );
+    }
+    let ck_sources: Vec<String> = if !ck_fits_arch {
+        Vec::new()
+    } else {
+        std::fs::read_dir(ck_dir)
+            .expect("failed to read ck_flash_attn dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.path()
+                    .extension()
+                    .is_some_and(|ext| ext == "cpp" || ext == "cu")
+            })
+            .map(|e| e.path().to_string_lossy().into_owned())
+            .collect()
+    };
 
     for src in &ck_sources {
         let stem = Path::new(src)
