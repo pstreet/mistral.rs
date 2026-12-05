@@ -690,7 +690,20 @@ impl Sdpa {
                 candle_core::bail!("`cuda` feature is not enabled")
             }
         } else {
-            naive_sdpa(q, &k, &v, mask, sdpa_params)
+            // naive_sdpa has no causal flag: a causal request without a mask (CausalFlash when
+            // no flash kernel ran, e.g. a ROCm prefix-cache prefill without CK) needs one here.
+            let causal_mask = match mask {
+                None if causal && seq_len > 1 => eager_attention_mask(
+                    seq_len,
+                    k.dim(2)?,
+                    true,
+                    sdpa_params.sliding_window,
+                    q.dtype(),
+                    q.device(),
+                )?,
+                _ => None,
+            };
+            naive_sdpa(q, &k, &v, mask.or(causal_mask.as_ref()), sdpa_params)
         }
     }
 }
@@ -778,6 +791,40 @@ mod tests {
         let expected = candle_nn::ops::softmax(&logits, D::Minus1)?.matmul(&v)?;
 
         assert_eq!(out.shape().dims(), &[b, h, q_len, d]);
+        assert_close(&out, &expected)
+    }
+
+    // A prefix-cache prefill without a flash kernel (ROCm without CK) reaches naive_sdpa as a
+    // causal request with no mask tensor: the queries must still not see later keys.
+    #[test]
+    fn a_causal_request_without_a_mask_hides_later_keys_on_the_eager_path() -> CandleResult<()> {
+        let (b, h, q_len, kv_len, d) = (1, 2, 3, 5, 4);
+        let values = |len: usize, div: f32| -> CandleResult<Tensor> {
+            let n = b * h * len * d;
+            Tensor::from_vec(
+                (0..n).map(|x| (x % 7) as f32 / div).collect::<Vec<_>>(),
+                (b, h, len, d),
+                &Device::Cpu,
+            )
+        };
+        let (q, k, v) = (
+            values(q_len, 3.0)?,
+            values(kv_len, 5.0)?,
+            values(kv_len, 2.0)?,
+        );
+        let sdpa_params = SdpaParams {
+            n_kv_groups: 1,
+            softcap: None,
+            softmax_scale: 1.0,
+            sliding_window: None,
+            sinks: None,
+        };
+
+        let out = Sdpa.run_attention_noflash(&q, &k, &v, None, &sdpa_params, true)?;
+        // Bottom-right aligned: query i sits at position kv_len - q_len + i.
+        let mask = eager_attention_mask(q_len, kv_len, true, None, DType::F32, &Device::Cpu)?;
+        let expected = Sdpa.run_attention_noflash(&q, &k, &v, mask.as_ref(), &sdpa_params, true)?;
+
         assert_close(&out, &expected)
     }
 
