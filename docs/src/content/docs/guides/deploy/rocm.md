@@ -166,6 +166,43 @@ For a complete documented example with all tuning knobs (managed weights,
 HIP solo gate, GGUF mmap tuning, etc.) see
 [scripts/mistralrs-server-wrapper.sh](../../../../../../scripts/mistralrs-server-wrapper.sh).
 
+## Split a model between VRAM and system RAM
+
+A model larger than the free VRAM, or one that shares the GPU with other
+work, can keep its first layers on the GPU and run the rest on the CPU.
+`-n` gives the number of repeating layers per GPU; the remaining layers load
+on the host:
+
+```bash
+# Qwen2.5-7B (28 layers): 14 on hip:0, 14 on the CPU
+mistralrs serve -p 1234 -n "0:14" -m ./Qwen2.5-7B-Instruct-GGUF -f qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf
+```
+
+From the SDK:
+
+```rust
+use mistralrs::{DeviceLayerMapMetadata, DeviceMapMetadata, DeviceMapSetting, GgufModelBuilder};
+
+let model = GgufModelBuilder::new(dir, vec![file])
+    .with_device_mapping(DeviceMapSetting::Map(DeviceMapMetadata::from_num_device_layers(
+        vec![DeviceLayerMapMetadata { ordinal: 0, layers: 14 }],
+    )))
+    .build()
+    .await?;
+```
+
+Without `-n`, automatic mapping fills the GPU first and spills the rest to
+the CPU when the weights and the KV cache for `--max-seq-len` do not fit.
+Under WSL2 the GPU also drives the Windows desktop, so it keeps at least
+1.5 GiB of VRAM free (512 MB elsewhere).
+
+Each layer keeps its KV cache on its own device, so the GPU only holds the
+cache of its layers. Unless `--pa-context-len` or `--pa-memory-mb` says
+otherwise, a split model's pool holds `--max-seq-len` tokens (the model's
+native context at most) instead of filling the VRAM left after loading. Decode graphs are off for split models (the log says
+so): a graph runs the whole forward on the GPU stream, and the CPU layers
+cannot be part of it. Decode speed is bound by the CPU half.
+
 ## ROCm runtime knobs
 
 These environment variables tune the ROCm path; the full definitions
