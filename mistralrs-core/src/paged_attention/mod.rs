@@ -76,9 +76,39 @@ pub(crate) fn block_aligned_sliding_window_start(
 #[cfg(test)]
 mod tests {
     use super::{
-        block_aligned_sliding_window_start, fit_post_load_cache_budget, utilization_kv_budget_mb,
-        MemoryGpuConfig, PagedAttentionConfig, PagedCacheType, UTILIZATION_RUNTIME_RESERVE_PERCENT,
+        block_aligned_sliding_window_start, fit_post_load_cache_budget, split_model_pool,
+        utilization_kv_budget_mb, MemoryGpuConfig, PagedAttentionConfig, PagedCacheType,
+        UTILIZATION_RUNTIME_RESERVE_PERCENT,
     };
+
+    #[test]
+    fn split_models_size_a_default_pool_by_context() {
+        let tokens = |cfg| match cfg {
+            MemoryGpuConfig::ContextSize(n) => Some(n),
+            _ => None,
+        };
+        let default = MemoryGpuConfig::Utilization(0.9);
+        assert_eq!(
+            tokens(split_model_pool(default, true, Some(8192), 32768)),
+            Some(8192)
+        );
+        assert_eq!(
+            tokens(split_model_pool(default, true, Some(131072), 32768)),
+            Some(32768)
+        );
+        assert_eq!(
+            tokens(split_model_pool(default, true, None, 32768)),
+            Some(32768)
+        );
+        assert!(matches!(
+            split_model_pool(default, false, Some(8192), 32768),
+            MemoryGpuConfig::Utilization(_)
+        ));
+        assert!(matches!(
+            split_model_pool(MemoryGpuConfig::MbAmount(512), true, Some(8192), 32768),
+            MemoryGpuConfig::MbAmount(512)
+        ));
+    }
 
     #[test]
     fn sliding_window_retains_prior_window_and_whole_query() {
@@ -490,6 +520,26 @@ pub enum MemoryGpuConfig {
     ContextSize(usize),
 }
 
+/// A model split across GPU and CPU keeps on the GPU only the KV of its GPU
+/// layers. A utilization pool, sized from the VRAM left after loading, holds a
+/// runtime floor (15% of the card) out of it and comes out empty when other work
+/// uses the GPU, so it takes the requested context instead (native at most).
+fn split_model_pool(
+    mem_gpu: MemoryGpuConfig,
+    mixed_devices: bool,
+    max_num_tokens: Option<usize>,
+    native_tokens: usize,
+) -> MemoryGpuConfig {
+    match mem_gpu {
+        MemoryGpuConfig::Utilization(_) if mixed_devices => MemoryGpuConfig::ContextSize(
+            max_num_tokens
+                .filter(|&n| n > 0)
+                .map_or(native_tokens, |n| n.min(native_tokens)),
+        ),
+        other => other,
+    }
+}
+
 // See `pagedattention.cu` CALL_V1_LAUNCHER_BLOCK_SIZE
 const SUPPORTED_BLOCK_SIZE: &[usize] = &[8, 16, 32];
 
@@ -736,6 +786,9 @@ pub fn calculate_cache_config(
     if cache_devices.is_empty() {
         cache_devices.push(device);
     }
+    let mixed_devices =
+        cache_devices.iter().any(|d| d.is_cpu()) && cache_devices.iter().any(|d| !d.is_cpu());
+    let mem_gpu = split_model_pool(mem_gpu, mixed_devices, max_num_tokens, config.max_seq_len());
 
     // Tensor-parallel devices hold an approximately equal share of the model weights.
     let num_devices = cache_devices.len();
