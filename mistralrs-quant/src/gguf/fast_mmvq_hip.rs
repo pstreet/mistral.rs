@@ -1212,4 +1212,77 @@ mod tests {
         }
         Ok(())
     }
+
+    // Activations Q8_1 holds exactly, whether it groups 32 values (mmvq) or 128
+    // (MMQ): integers in [-15, 15] times 2^-6, one element per 32 at +-127
+    // (alternating, so 128-value sums stay small) so that d = amax / 127 = 2^-6,
+    // and every block sum fits f16. The GPU result then differs from an F64
+    // product over the dequantized weights only by F32 accumulation order.
+    fn q8_1_exact_input(m: usize, k: usize) -> Result<Tensor> {
+        let values = (0..m * k)
+            .map(|index| {
+                let block = index / 32;
+                let q: i32 = if index % 32 == block * 7 % 32 {
+                    if block % 2 == 0 {
+                        127
+                    } else {
+                        -127
+                    }
+                } else {
+                    ((index * 37 + block * 11) % 31) as i32 - 15
+                };
+                q as f32 / 64.0
+            })
+            .collect::<Vec<_>>();
+        Tensor::from_vec(values, (m, k), &Device::Cpu)
+    }
+
+    // Decode (M = 1, 4: mmvq) and prefill-sized (M = 32) GGUF matmuls at the
+    // Qwen2.5-3B/7B reduction sizes, through the real dispatch, F32 in and out.
+    #[test]
+    fn hip_gguf_matmul_matches_f64_reference_at_model_sizes() -> Result<()> {
+        let hip = Device::new_hip(0)?;
+        const ROWS: usize = 512;
+        for dtype in [
+            GgmlDType::Q4_0,
+            GgmlDType::Q8_0,
+            GgmlDType::Q4K,
+            GgmlDType::Q6K,
+        ] {
+            for k in [2048, 3584, 11008, 18944] {
+                let w = Arc::new(QTensor::quantize_onto(
+                    &patterned((ROWS, k), 11, 0.03)?,
+                    dtype,
+                    &hip,
+                )?);
+                let w_ref = w
+                    .dequantize(&hip)?
+                    .to_device(&Device::Cpu)?
+                    .to_dtype(DType::F64)?;
+                let layer = crate::GgufMatMul::new(QuantMethodConfig::Gguf {
+                    q_weight: w.clone(),
+                    b: None,
+                })?;
+                for m in [1, 4, 32] {
+                    let xs = q8_1_exact_input(m, k)?;
+                    let expected = xs.to_dtype(DType::F64)?.matmul(&w_ref.t()?)?;
+                    let got = layer
+                        .forward(&xs.to_device(&hip)?.unsqueeze(0)?)?
+                        .squeeze(0)?
+                        .to_device(&Device::Cpu)?
+                        .to_dtype(DType::F64)?;
+                    let err = (got - &expected)?.abs()?.max_all()?.to_scalar::<f64>()?;
+                    let scale = expected.abs()?.max_all()?.to_scalar::<f64>()?;
+                    // mmvq (m <= 8) lands at ~5e-7. The MMQ batch path, which this
+                    // test only watches, measured 1.2-1.4e-3 on Q4_K (1e-6 elsewhere).
+                    let bound = if m <= MMVQ_MAX_BATCH { 1e-3 } else { 2e-3 };
+                    assert!(
+                        err / scale <= bound,
+                        "{dtype:?} k={k} m={m}: max error {err} vs max |ref| {scale}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 }
