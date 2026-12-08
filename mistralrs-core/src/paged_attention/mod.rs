@@ -46,6 +46,18 @@ use tracing::info;
 pub const DEFAULT_PAGED_ATTENTION_BLOCK_SIZE: usize = 32;
 const GPU_RESERVE_FRACTION: f64 = 0.02;
 const GPU_MIN_RESERVE_BYTES: usize = 512 * 1024 * 1024;
+/// Under WSL2 the GPU also drives the Windows desktop (through /dev/dxg), whose
+/// VRAM use keeps moving after the model loads.
+const WSL_GPU_MIN_RESERVE_BYTES: usize = 1536 * 1024 * 1024;
+
+fn gpu_min_reserve_bytes() -> usize {
+    static SHARED_WITH_WSL_DESKTOP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SHARED_WITH_WSL_DESKTOP.get_or_init(|| std::path::Path::new("/dev/dxg").exists()) {
+        WSL_GPU_MIN_RESERVE_BYTES
+    } else {
+        GPU_MIN_RESERVE_BYTES
+    }
+}
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 pub(crate) fn device_memory_cap(available_bytes: usize, device: &Device) -> usize {
@@ -54,7 +66,7 @@ pub(crate) fn device_memory_cap(available_bytes: usize, device: &Device) -> usiz
     } else {
         let fractional_reserve = (available_bytes as f64 * GPU_RESERVE_FRACTION) as usize;
         let reserve = fractional_reserve
-            .max(GPU_MIN_RESERVE_BYTES)
+            .max(gpu_min_reserve_bytes())
             .min(available_bytes);
         available_bytes.saturating_sub(reserve)
     }
