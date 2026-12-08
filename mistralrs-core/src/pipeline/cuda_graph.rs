@@ -363,6 +363,7 @@ pub(crate) enum CudaGraphDispatchReason {
     CaptureExhausted,
     Fallback,
     HipSoloGate,
+    HostMappedLayers,
 }
 
 impl CudaGraphDispatchReason {
@@ -383,6 +384,7 @@ impl CudaGraphDispatchReason {
             Self::CaptureExhausted => "capture_exhausted",
             Self::Fallback => "fallback",
             Self::HipSoloGate => "hip_solo_gate",
+            Self::HostMappedLayers => "host_mapped_layers",
         }
     }
 }
@@ -4788,6 +4790,20 @@ pub(crate) fn is_cuda_graph_device(device: &candle_core::Device) -> bool {
 #[cfg(all(feature = "rocm", not(feature = "cuda")))]
 pub(crate) fn is_cuda_graph_device(device: &candle_core::Device) -> bool {
     device.is_hip()
+}
+
+/// A decode graph captures the whole forward on the GPU stream. A layer the
+/// mapper puts on the host copies activations to the CPU mid-forward, which
+/// capture forbids, so models split across GPU and CPU decode eagerly.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(crate) fn decode_graphs_fit_mapping(mapper: &dyn crate::device_map::DeviceMapper) -> bool {
+    let fits = mapper.get_unique_devices().iter().all(is_cuda_graph_device);
+    if !fits && cuda_decode_graphs_enabled() {
+        mistralrs_quant::log::once_log_info(
+            "Decode graphs are off for this model: some layers run on the CPU.",
+        );
+    }
+    fits
 }
 
 fn copy_var_map(

@@ -1935,6 +1935,14 @@ impl MultimodalPipeline {
             );
             return Ok(None);
         }
+        if !crate::pipeline::cuda_graph::decode_graphs_fit_mapping(&*self.mapper) {
+            record_cuda_graph_dispatch(
+                CudaGraphComponent::Target,
+                CudaGraphDispatchMode::Skipped,
+                CudaGraphDispatchReason::HostMappedLayers,
+            );
+            return Ok(None);
+        }
         if !hip_decode_graph_replay_allowed(&input_ids.device()) {
             record_cuda_graph_dispatch(
                 CudaGraphComponent::Target,
@@ -2172,6 +2180,7 @@ impl MultimodalPipeline {
         let probe = Tensor::zeros((1, 1), DType::U32, &device)?;
         if !cuda_decode_graphs_enabled()
             || !crate::pipeline::cuda_graph::is_cuda_graph_device(&device)
+            || !crate::pipeline::cuda_graph::decode_graphs_fit_mapping(&*self.mapper)
             || !hip_decode_graph_capture_permitted(&device)
             || !self.model.supports_cuda_decode_graphs_for_args(
                 &*self.model.default_model_specific_args(&probe),

@@ -1879,6 +1879,14 @@ impl NormalPipeline {
             );
             return Ok(None);
         }
+        if !crate::pipeline::cuda_graph::decode_graphs_fit_mapping(&*self.mapper) {
+            record_cuda_graph_dispatch(
+                CudaGraphComponent::Target,
+                CudaGraphDispatchMode::Skipped,
+                CudaGraphDispatchReason::HostMappedLayers,
+            );
+            return Ok(None);
+        }
         if !hip_decode_graph_replay_allowed(&input_ids.device()) {
             record_cuda_graph_dispatch(
                 CudaGraphComponent::Target,
@@ -2112,6 +2120,7 @@ impl NormalPipeline {
         let device = self.device();
         if !cuda_decode_graphs_enabled()
             || !crate::pipeline::cuda_graph::is_cuda_graph_device(&device)
+            || !crate::pipeline::cuda_graph::decode_graphs_fit_mapping(&*self.mapper)
             || !hip_decode_graph_capture_permitted(&device)
             || !self.model.supports_cuda_decode_graphs()
             || !cuda_decode_graph_supported_for_model(self.metadata.model_metadata.as_deref())
