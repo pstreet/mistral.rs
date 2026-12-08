@@ -104,6 +104,7 @@ fn main() {
 
     println!("cargo::rustc-check-cfg=cfg(has_flashinfer_gdn_sm90_kernel)");
     println!("cargo::rustc-check-cfg=cfg(has_gdn_fp8_producer)");
+    println!("cargo::rustc-check-cfg=cfg(rocm_ck_fa)");
 
     #[cfg(feature = "cudnn")]
     add_cudnn_link_search();
@@ -168,6 +169,7 @@ fn build_rocm() {
     println!("cargo:rerun-if-env-changed=ROCM_PATH");
     println!("cargo:rerun-if-env-changed=CANDLE_ROCM_ARCH");
     println!("cargo:rerun-if-env-changed=MISTRALRS_ROCM_COMPAT_INCLUDE");
+    println!("cargo:rerun-if-env-changed=MISTRALRS_CK_TILE_INCLUDE");
 
     let build_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
 
@@ -223,15 +225,31 @@ fn build_rocm() {
     }
 
     // CK flash attention: compile .cpp files with -std=c++20 and CK include path.
-    // The generated instances specialize ck_tile::gfx115_t, so other targets skip them;
-    // only the flash-attn feature dispatches to them (kernels resolve at call time).
+    // The instances need a ck_tile newer than ROCm 7.2.1's: its qr_ks_vs pipeline
+    // feeds the P tile to the P*V WMMA without the gfx11 operand layout. gfx115x
+    // builds take ck_tile from the ROCm install (TheRock); other gfx11 targets opt
+    // in with MISTRALRS_CK_TILE_INCLUDE (scripts/fetch-ck-tile.sh stages one).
+    // Built instances are dispatched for prefill (kernels resolve at call time).
     let ck_dir = "src/rocm_ck_flash_attn";
-    let ck_fits_arch = arch.starts_with("gfx115");
+    let ck_include = std::env::var("MISTRALRS_CK_TILE_INCLUDE")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let ck_fits_arch =
+        arch.starts_with("gfx115") || (arch.starts_with("gfx11") && ck_include.is_some());
     if !ck_fits_arch && std::env::var_os("CARGO_FEATURE_FLASH_ATTN").is_some() {
         panic!(
-            "the CK flash attention instances target gfx115x; build {arch} without the flash-attn feature"
+            "the CK flash attention instances need gfx115x, or gfx11 with MISTRALRS_CK_TILE_INCLUDE; build {arch} without the flash-attn feature"
         );
     }
+    if ck_fits_arch {
+        println!("cargo:rustc-cfg=rocm_ck_fa");
+    }
+    // The tag only names the instance symbols; the device code is picked by __gfx11__.
+    let ck_arch_tag = if arch.starts_with("gfx115") {
+        "ck_tile::gfx115_t"
+    } else {
+        "ck_tile::gfx11_t"
+    };
     let ck_sources: Vec<String> = if !ck_fits_arch {
         Vec::new()
     } else {
@@ -254,13 +272,16 @@ fn build_rocm() {
             .to_string_lossy()
             .into_owned();
         let object = build_dir.join(format!("{stem}.o"));
-        let status = compiler_command(format!("{root}/bin/hipcc"))
-            .arg(src)
-            .arg("-I")
-            .arg(&compat)
+        let mut cmd = compiler_command(format!("{root}/bin/hipcc"));
+        cmd.arg(src).arg("-I").arg(&compat);
+        if let Some(dir) = &ck_include {
+            cmd.arg("-I").arg(dir);
+        }
+        let status = cmd
             .arg("-I")
             .arg(format!("{root}/include"))
             .arg(format!("--offload-arch={arch}"))
+            .arg(format!("-DMISTRALRS_CK_ARCH={ck_arch_tag}"))
             .arg("-DUSE_ROCM")
             .arg("-DCK_TILE_FMHA_FWD_FAST_EXP2=0")
             .arg("-std=c++20")

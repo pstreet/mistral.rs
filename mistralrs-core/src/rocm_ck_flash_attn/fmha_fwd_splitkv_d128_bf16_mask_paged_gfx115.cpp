@@ -12,7 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-#if !defined(__HIP_DEVICE_COMPILE__) || (defined(__gfx115__))
+#if !defined(__HIP_DEVICE_COMPILE__) || (defined(__gfx11__) || defined(__gfx115__))
 
 using fmha_dtype = FmhaFwdBf16;
 
@@ -108,7 +108,7 @@ using combine_trait = fmha_fwd_splitkv_combine_traits_<
     128, FmhaFwdBf16, true, 32, true, false, true, true>;
 
 template<>
-void fmha_fwd_splitkv_oneshot_<trait, ck_tile::gfx115_t>(const ck_tile::stream_config& s, fmha_fwd_splitkv_args a)
+void fmha_fwd_splitkv_oneshot_<trait, MISTRALRS_CK_ARCH>(const ck_tile::stream_config& s, fmha_fwd_splitkv_args a)
 {
     using k_ = fmha_kernel;
     auto [kargs, grids] = fmha_fwd_splitkv_create_kargs_and_grids<k_>(a);
@@ -119,19 +119,19 @@ void fmha_fwd_splitkv_oneshot_<trait, ck_tile::gfx115_t>(const ck_tile::stream_c
                 int(kargs.num_splits));
     const dim3 blocks                      = k_::BlockSize();
     constexpr ck_tile::index_t kBlockPerCu = k_::kBlockPerCu;
-    auto r = ck_tile::launch_kernel(s, ck_tile::make_kernel<kBlockPerCu, ck_tile::gfx115_t>(k_{}, grids, blocks, 0, kargs));
+    auto r = ck_tile::launch_kernel(s, ck_tile::make_kernel<kBlockPerCu, MISTRALRS_CK_ARCH>(k_{}, grids, blocks, 0, kargs));
     ck_tile::ignore = r;
 }
 
 template<>
-void fmha_fwd_splitkv_combine_oneshot_<combine_trait, ck_tile::gfx115_t>(const ck_tile::stream_config& s, fmha_fwd_splitkv_args a)
+void fmha_fwd_splitkv_combine_oneshot_<combine_trait, MISTRALRS_CK_ARCH>(const ck_tile::stream_config& s, fmha_fwd_splitkv_args a)
 {
     using k_ = fmha_combine_kernel;
     auto [kargs, grids] = fmha_fwd_splitkv_combine_create_kargs_and_grids<k_>(a);
     const dim3 blocks                      = k_::BlockSize();
     constexpr ck_tile::index_t kBlockPerCu = k_::kBlockPerCu;
-    auto r = ck_tile::launch_kernel(s, ck_tile::make_kernel<kBlockPerCu, ck_tile::gfx115_t>(k_{}, grids, blocks, 0, kargs));
+    auto r = ck_tile::launch_kernel(s, ck_tile::make_kernel<kBlockPerCu, MISTRALRS_CK_ARCH>(k_{}, grids, blocks, 0, kargs));
     ck_tile::ignore = r;
 }
 
-#endif // !defined(__HIP_DEVICE_COMPILE__) || (defined(__gfx115__))
+#endif // !defined(__HIP_DEVICE_COMPILE__) || (defined(__gfx11__) || defined(__gfx115__))

@@ -15,12 +15,12 @@ extern template void fmha_fwd_splitkv_oneshot_<
         ck_tile::BlockFmhaPipelineEnum::QRKSVS, false, splitkv_mask_t,
         ck_tile::BlockAttentionBiasEnum::NO_BIAS, true, false, true, false,
         true, true, false, false>,
-    ck_tile::gfx115_t>(const ck_tile::stream_config&, fmha_fwd_splitkv_args);
+    MISTRALRS_CK_ARCH>(const ck_tile::stream_config&, fmha_fwd_splitkv_args);
 
 extern template void fmha_fwd_splitkv_combine_oneshot_<
     fmha_fwd_splitkv_combine_traits_<
         128, FmhaFwdBf16, true, 32, true, false, true, true>,
-    ck_tile::gfx115_t>(const ck_tile::stream_config&, fmha_fwd_splitkv_args);
+    MISTRALRS_CK_ARCH>(const ck_tile::stream_config&, fmha_fwd_splitkv_args);
 
 using splitkv_trait = fmha_fwd_splitkv_traits_<
     128, FmhaFwdBf16, true, 64, 64, 32, 128, 32, 128, true,
@@ -153,7 +153,7 @@ extern "C" float ck_flash_attn_splitkv_fwd(
     s.stream_id_  = reinterpret_cast<hipStream_t>(stream);
     s.time_kernel_ = false;
 
-    fmha_fwd_splitkv_oneshot_<splitkv_trait, ck_tile::gfx115_t>(s, a);
-    fmha_fwd_splitkv_combine_oneshot_<splitkv_combine_trait, ck_tile::gfx115_t>(s, a);
+    fmha_fwd_splitkv_oneshot_<splitkv_trait, MISTRALRS_CK_ARCH>(s, a);
+    fmha_fwd_splitkv_combine_oneshot_<splitkv_combine_trait, MISTRALRS_CK_ARCH>(s, a);
     return 0.0f;
 }

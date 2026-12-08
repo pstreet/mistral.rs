@@ -41,6 +41,21 @@ Keep these exports in one place (an env file sourced by both your shell
 and the service wrapper below) so interactive builds and the server
 never disagree about the toolchain.
 
+### CK flash attention on other gfx11 GPUs
+
+Prefill attention uses Composable Kernel (CK) flash attention when its
+instances are built for the target, and the eager `naive_sdpa` otherwise.
+gfx115x builds take CK from the ROCm install. Other gfx11 targets
+(gfx1100-gfx1103) need a `ck_tile` newer than ROCm 7.2.1 ships, staged by a
+script and passed at build time:
+
+```bash
+export MISTRALRS_CK_TILE_INCLUDE="$(scripts/fetch-ck-tile.sh)"
+```
+
+Without it these targets build and run on the eager path. CK covers BF16
+with head dims 128 and 256; other shapes stay eager.
+
 ## Build
 
 ```bash
@@ -167,6 +182,7 @@ live in the [environment variables reference](/reference/environment-variables/)
 | `MISTRALRS_DECODE_ARENA_OVERRIDE=<bytes>` | Raise the decode-graph capture arena if capture fails with an overflow; the log prints the size actually needed. |
 | `CANDLE_LT_COMPUTE=32` | Force F32 accumulation in F16 hipBLASLt GEMMs. The F16 heuristic failures that once required this on RDNA parts no longer occur on current ROCm stacks, and F32 is performance-neutral; keep only as a fallback for old stacks. |
 | `MISTRALRS_NO_FAST_MMQ=1` | Override the per-dtype MMQ dispatch: route every supported dtype's large-batch quantized GEMMs through dequantize + hipBLASLt. By default only Q6K batches above candle's dequant-GEMM row threshold (`CANDLE_DMM_F16_MIN`, default 256) take that path (MMQ Q6K plateaus far below the dequant GEMM at large batches); Q4K/Q5K/Q8_0 and small batches use the fused MMQ kernels. |
+| `MISTRALRS_CK_FLASH_ATTN=0` | Run prefill attention on the eager `naive_sdpa` path even when the CK flash attention instances are built (for A/B comparisons). |
 | `CANDLE_DMM_F16_MIN=<rows>` | Minimum `b*m` rows for the dequantize-to-F16 GEMM path (default 256). |
 
 ## Verify

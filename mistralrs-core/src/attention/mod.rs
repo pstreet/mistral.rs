@@ -321,10 +321,9 @@ impl Sdpa {
             // CK kernels are hipcc-built; the launcher is Storage::Hip-
             // shaped (the AMD role's storage in every rocm build). The
             // NVIDIA role never reaches these binaries (is_hip() is false
-            // there). flash-attn is role-agnostic: it fires on the hip role
-            // in every build shape when the feature is compiled in, and
-            // no role gets flash attention when it is absent.
-            if crate::using_flash_attn()
+            // there). They fire on the hip role whenever build.rs compiled
+            // them for the target arch (see `ck_flash_attn_enabled`).
+            if crate::rocm::ck_flash_attn_enabled()
                 && q.device().is_hip()
                 && q.dtype() == DType::BF16
                 && k.dtype() == DType::BF16
@@ -338,9 +337,15 @@ impl Sdpa {
                 // while naive_sdpa's ATTENTION_SCORE_CLAMP is on scaled scores. Convert:
                 // clamp_scaled = 10.0  =>  clamp_raw = 10.0 / softmax_scale.
                 // When the model has its own softcap (Gemma), pass it through as-is.
+                // Without either, 0 selects the uncapped kernels, as naive_sdpa
+                // only clamps on opt-in.
                 let softcap = sdpa_params.softcap.map(|x| x as f32).unwrap_or_else(|| {
-                    (crate::attention::backends::naive::ATTENTION_SCORE_CLAMP as f32)
-                        / sdpa_params.softmax_scale
+                    if crate::attention::backends::naive::score_clamp_enabled() {
+                        (crate::attention::backends::naive::ATTENTION_SCORE_CLAMP as f32)
+                            / sdpa_params.softmax_scale
+                    } else {
+                        0.0
+                    }
                 });
                 if let Some(out) = crate::rocm::ck_flash_attn(
                     q,

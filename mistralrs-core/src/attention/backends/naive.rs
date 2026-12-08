@@ -13,7 +13,7 @@ pub(crate) const ATTENTION_SCORE_CLAMP: f64 = 10.0;
 /// `MISTRALRS_ATTENTION_SCORE_CLAMP=1`: on by default it flattened the sharp attention of
 /// models without QK-norm (Qwen2.5 answered off-topic on HIP), and the F32 softmax does
 /// not overflow without it.
-fn score_clamp_enabled() -> bool {
+pub(crate) fn score_clamp_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("MISTRALRS_ATTENTION_SCORE_CLAMP").is_ok_and(|v| v == "1")
