@@ -1309,4 +1309,43 @@ mod tests {
         }
         Ok(())
     }
+
+    // Long BF16 batches past the gfx110x hand-off run a BF16 dequant + GEMM instead of MMQ.
+    #[test]
+    fn hip_long_bf16_batches_match_f64_reference() -> Result<()> {
+        let hip = Device::new_hip(0)?;
+        let arch = crate::gguf::fast_mmq::device_arch(&hip)?;
+        for dtype in [GgmlDType::Q4K, GgmlDType::Q6K] {
+            let k = 3584;
+            let w = Arc::new(QTensor::quantize_onto(
+                &patterned((512, k), 11, 0.03)?,
+                dtype,
+                &hip,
+            )?);
+            let w_ref = w
+                .dequantize(&hip)?
+                .to_device(&Device::Cpu)?
+                .to_dtype(DType::F64)?;
+            let layer = crate::GgufMatMul::new(QuantMethodConfig::Gguf {
+                q_weight: w.clone(),
+                b: None,
+            })?;
+            let m = crate::gguf::fast_mmq::rdna3_bf16_dequant_rows(dtype, arch).unwrap_or(512) + 88;
+            let xs = patterned((m, k), 3, 0.5)?.to_dtype(DType::BF16)?;
+            let expected = xs.to_dtype(DType::F64)?.matmul(&w_ref.t()?)?;
+            let got = layer
+                .forward(&xs.to_device(&hip)?.unsqueeze(0)?)?
+                .squeeze(0)?
+                .to_device(&Device::Cpu)?
+                .to_dtype(DType::F64)?;
+            let err = (got - &expected)?.abs()?.max_all()?.to_scalar::<f64>()?;
+            let scale = expected.abs()?.max_all()?.to_scalar::<f64>()?;
+            // BF16 weights and a BF16 output measured 2-3e-3 here, MMQ 2.4-3.1e-3.
+            assert!(
+                err / scale <= 5e-3,
+                "{dtype:?} m={m}: max error {err} vs max |ref| {scale}"
+            );
+        }
+        Ok(())
+    }
 }

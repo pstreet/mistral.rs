@@ -358,6 +358,16 @@ impl GgufMatMul {
                 return Ok(Some(fast_mmq::plain(q, a)?));
             }
 
+            // Past the MMQ hand-off on gfx110x: BF16 weights and a BF16 hipBLAS GEMM, which
+            // skips the F16 casts of the generic dequant path.
+            if a.dtype() == DType::BF16
+                && fast_mmq::rdna3_bf16_dequant_rows(q.dtype(), arch)
+                    .is_some_and(|rows| flat_batch > rows)
+            {
+                let w = q.dequantize_bf16(&q.device())?;
+                return Ok(Some(a.broadcast_matmul(&w.t()?)?));
+            }
+
             // Without MMQ, MMVQ still covers every batch its launchers take.
             if flat_batch <= fast_mmvq::MMVQ_MAX_BATCH && mmvq_allowed {
                 return Ok(Some(fast_mmvq::plain(q, a)?));

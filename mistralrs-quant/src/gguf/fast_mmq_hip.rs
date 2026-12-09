@@ -71,8 +71,27 @@ pub fn supports(dtype: GgmlDType) -> bool {
     )
 }
 
+/// Largest batch MMQ keeps for `dtype` on RDNA3 discrete GPUs (gfx110x) before a BF16 dequant
+/// plus hipBLAS GEMM (WMMA) takes over. Dequantizing writes the whole weight, so it only pays
+/// off on long batches. gfx1102, 7B shapes, M = 2048: Q4_K 16.9 -> 14.8 ms (3584x18944),
+/// 35.4 -> 27.0 ms (37888x3584), but MMQ still wins at M = 512; Q6_K wins from M = 512
+/// (49.9 -> 27.9 ms at 2048). Q8_0 is even at 2048 and stays on MMQ.
+pub fn rdna3_bf16_dequant_rows(dtype: GgmlDType, arch: GpuArch) -> Option<usize> {
+    if !matches!(arch, GpuArch::Rocm { gfx: (11, 0, _) }) {
+        return None;
+    }
+    match dtype {
+        GgmlDType::Q4K => Some(512),
+        GgmlDType::Q2K | GgmlDType::Q6K => Some(256),
+        _ => None,
+    }
+}
+
 // Mirror of fast_mmq::dequant_handoff_rows - keep in sync.
 pub fn dequant_handoff_rows(dtype: GgmlDType, arch: GpuArch) -> Option<usize> {
+    if let Some(rows) = rdna3_bf16_dequant_rows(dtype, arch) {
+        return Some(rows);
+    }
     if matches!(arch, GpuArch::Rocm { gfx: (11, _, _) })
         && matches!(dtype, GgmlDType::Q2K | GgmlDType::Q6K)
     {
