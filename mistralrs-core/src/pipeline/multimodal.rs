@@ -2094,6 +2094,7 @@ impl MultimodalPipeline {
             cache_config.block_size,
             recurrent_batch_kind,
         )?;
+        crate::host_embedding::stage(&step.input_ids)?;
         if let Some(replay) = state.replay(&key, &step, CudaDecodeGraphReplayInput::Host)? {
             if let Some(spec_state) = replay.spec_state.as_deref() {
                 if let Err(err) = self.model.install_speculative_graph_state(spec_state) {
@@ -2485,6 +2486,8 @@ impl MultimodalPipeline {
             if nonmutating_transition_capture {
                 warm_spec_state = None;
             }
+            // The captured forward reads host embeddings from their staged buffers.
+            crate::host_embedding::stage(&step.input_ids)?;
             // CUDA stream capture records recurrent writes without executing them.
             let entry = capture_cuda_decode_graph(
                 CudaDecodeGraphCaptureCtx {

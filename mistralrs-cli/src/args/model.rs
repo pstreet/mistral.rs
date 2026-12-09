@@ -686,6 +686,13 @@ pub struct DeviceOptions {
     #[arg(short = 'n', long, value_delimiter = ';')]
     pub device_layers: Option<Vec<String>>,
 
+    /// Keep the token embedding table in RAM (also MISTRALRS_CPU_EMBEDDINGS=1): the layers
+    /// and the head stay on the GPU, decode graphs stay on. Automatic device mapping turns it
+    /// on by itself when that is what lets every layer fit (MISTRALRS_CPU_EMBEDDINGS=0 stops it).
+    #[arg(long)]
+    #[serde(default)]
+    pub cpu_embeddings: bool,
+
     /// Topology YAML file for device mapping
     #[arg(long)]
     pub topology: Option<PathBuf>,

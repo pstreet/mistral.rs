@@ -1078,6 +1078,9 @@ pub(crate) async fn apply_quant_resolution(
     if let Some(path) = device_options(model_type).hf_cache.clone() {
         mistralrs_core::set_hf_cache_path(path);
     }
+    if device_options(model_type).cpu_embeddings {
+        mistralrs_core::set_cpu_embeddings(true);
+    }
     if let Some(format) = model_format_mut(model_type) {
         format.normalize()?;
     }

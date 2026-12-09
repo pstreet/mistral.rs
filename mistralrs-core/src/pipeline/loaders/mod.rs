@@ -771,6 +771,12 @@ pub trait DeviceMappedModelLoader {
     fn num_layers(&self, config: &str) -> Result<usize>;
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>>;
 
+    /// Bytes of `non_mapped_size_in_bytes` that `--cpu-embeddings` keeps in RAM: the token
+    /// embedding table when it is not also the head. 0 turns the automatic offload off.
+    fn host_embedding_size_in_bytes(&self, _config: &str, _dtype: DType) -> Result<usize> {
+        Ok(0)
+    }
+
     fn checkpoint_layer_index(&self, _config: &str, tensor_name: &str) -> Option<usize> {
         checkpoint_inventory::standard_layer_index(tensor_name)
     }

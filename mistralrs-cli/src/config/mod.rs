@@ -273,6 +273,8 @@ pub struct DeviceOptionsToml {
     #[serde(default)]
     pub device_layers: Option<Vec<String>>,
     #[serde(default)]
+    pub cpu_embeddings: Option<bool>,
+    #[serde(default)]
     pub topology: Option<PathBuf>,
     #[serde(default)]
     pub hf_cache: Option<PathBuf>,
@@ -388,6 +390,7 @@ impl DeviceOptionsToml {
             cpu,
             device: self.device.clone(),
             device_layers: self.device_layers.clone(),
+            cpu_embeddings: self.cpu_embeddings.unwrap_or(false),
             topology: self.topology.clone(),
             hf_cache: self.hf_cache.clone(),
             max_seq_len: self.max_seq_len.unwrap_or(defaults.max_seq_len),

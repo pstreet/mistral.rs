@@ -234,9 +234,17 @@ impl<T: TryFromValue> TryValueInto<T> for Option<gguf_file::Value> {
 }
 
 macro_rules! tensor_info_size_in_bytes {
-    ($t:expr) => {
-        $t.shape.elem_count() / $t.ggml_dtype.block_size() * $t.ggml_dtype.type_size()
-    };
+    // An i-quant takes the size of the type it is repacked to on a GPU.
+    ($t:expr) => {{
+        let dtype = match $t.ggml_dtype {
+            dtype if dtype.is_iq() => mistralrs_quant::gguf_iq_repack_target(
+                dtype,
+                $t.shape.dims().last().copied().unwrap_or(0),
+            ),
+            dtype => dtype,
+        };
+        $t.shape.elem_count() / dtype.block_size() * dtype.type_size()
+    }};
     ($t:expr, $ty:expr) => {
         $t.shape.elem_count() * $ty.size_in_bytes()
     };
@@ -369,6 +377,16 @@ impl DeviceMappedModelLoader for GgufDeviceMapLoaderInner<'_, '_> {
     }
     fn num_layers(&self, _config: &str) -> Result<usize> {
         Ok(self.model.get_metadata()[&format!("{}.block_count", self.arch)].to_u32()? as usize)
+    }
+    fn host_embedding_size_in_bytes(&self, _config: &str, _dtype: DType) -> Result<usize> {
+        // Counted in F32 like `non_mapped_size_in_bytes`; a tied table is also the head.
+        if !self.model.has_tensor("output.weight") {
+            return Ok(0);
+        }
+        Ok(tensor_info_size_in_bytes!(
+            self.model.tensor_info("token_embd.weight")?,
+            DType::F32
+        ))
     }
     fn layer_sizes_in_bytes(
         &self,

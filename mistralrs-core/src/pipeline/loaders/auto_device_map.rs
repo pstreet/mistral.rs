@@ -184,6 +184,7 @@ pub fn get_device_layers(
     paged_attn_config: Option<&mut PagedAttentionConfig>,
 ) -> Result<DeviceMapMetadata> {
     let mapped_max = loader.mapped_max_act_size_elems(config, params)? * dtype.size_in_bytes();
+    let host_embedding_bytes = loader.host_embedding_size_in_bytes(config, dtype)?;
     let non_mapped_max =
         loader.non_mapped_max_act_size_elems(config, params)? * dtype.size_in_bytes();
 
@@ -439,7 +440,24 @@ pub fn get_device_layers(
             checked_memory_sum([remaining, mapped_max, remaining_kv_bytes])
         };
 
-        let layers_on_dev = if required_whole_capacity.is_some_and(|required| cap >= required) {
+        let fits_whole = required_whole_capacity.is_some_and(|required| cap >= required);
+        // Every layer fits on the primary GPU once the token embeddings stay in RAM: that
+        // keeps decode graphs, where a layer split would not.
+        let fits_with_host_embedding = ordinal == 0
+            && !dev.is_cpu()
+            && host_embedding_bytes > 0
+            && (crate::host_embedding::enabled() || crate::host_embedding::auto_allowed())
+            && required_whole_capacity
+                .is_some_and(|required| cap >= required.saturating_sub(host_embedding_bytes));
+        if !fits_whole && fits_with_host_embedding && !crate::host_embedding::enabled() {
+            info!(
+                "All {num_layers} layers fit on {} with the token embeddings ({} MB) in RAM: enabling --cpu-embeddings.",
+                dev.device_pretty_repr(),
+                b_to_mb!(host_embedding_bytes),
+            );
+            crate::host_embedding::set_cpu_embeddings(true);
+        }
+        let layers_on_dev = if fits_whole || fits_with_host_embedding {
             remaining = 0;
             num_layers - layer
         } else {
