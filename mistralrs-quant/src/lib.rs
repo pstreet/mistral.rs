@@ -2090,7 +2090,10 @@ pub fn try_fused_quantized_ffn(
     }
     #[cfg(feature = "rocm")]
     {
-        if flat_batch <= gguf::fast_mmvq::MMVQ_MAX_BATCH {
+        let arch = gguf::fast_mmq::device_arch(&gate_q.device())?;
+        if flat_batch <= gguf::fast_mmvq::max_batch(gate_q.dtype(), arch)
+            || flat_batch <= gguf::fast_mmvq::max_batch(down_q.dtype(), arch)
+        {
             return Ok(None);
         }
         if !fast_mmq_allowed() {
@@ -2193,7 +2196,8 @@ pub fn try_fused_quantized_gate_up(
     }
     #[cfg(feature = "rocm")]
     {
-        if flat_batch <= gguf::fast_mmvq::MMVQ_MAX_BATCH {
+        let arch = gguf::fast_mmq::device_arch(&gate_q.device())?;
+        if flat_batch <= gguf::fast_mmvq::max_batch(gate_q.dtype(), arch) {
             if !gguf::fast_mmvq::supports_fused_glu(xs.dtype(), gate_q.dtype()) {
                 return Ok(None);
             }
@@ -2325,7 +2329,8 @@ pub fn try_fused_quantized_qkv(
     }
     #[cfg(feature = "rocm")]
     {
-        if flat_batch <= gguf::fast_mmvq::MMVQ_MAX_BATCH {
+        let arch = gguf::fast_mmq::device_arch(&q_q.device())?;
+        if flat_batch <= gguf::fast_mmvq::max_batch(dtype, arch) {
             if !gguf::fast_mmvq::supports(dtype) {
                 return Ok(None);
             }

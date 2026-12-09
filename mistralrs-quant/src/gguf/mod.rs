@@ -344,23 +344,23 @@ impl GgufMatMul {
                 unreachable!("uses_fast_mmvq() requires QTensor weights")
             };
 
-            // Batch 1-8: use MMVQ (decode kernel)
-            if (1..=fast_mmvq::MMVQ_MAX_BATCH).contains(&flat_batch)
-                && std::env::var("MISTRALRS_NO_FAST_MMVQ").is_err()
-            {
+            let arch = fast_mmq::device_arch(&q.device())?;
+            let mmvq_allowed = std::env::var("MISTRALRS_NO_FAST_MMVQ").is_err();
+            // Small batches: MMVQ (decode kernel)
+            if (1..=fast_mmvq::max_batch(q.dtype(), arch)).contains(&flat_batch) && mmvq_allowed {
                 return Ok(Some(fast_mmvq::plain(q, a)?));
             }
 
-            // Batch > 8: use MMQ (prompt kernel)
-            if flat_batch > fast_mmvq::MMVQ_MAX_BATCH
-                && std::env::var("MISTRALRS_NO_FAST_MMQ").is_err()
-                && fast_mmq::batch_supported(
-                    q.dtype(),
-                    flat_batch,
-                    fast_mmq::device_arch(&q.device())?,
-                )
+            // Larger batches: MMQ (prompt kernel)
+            if std::env::var("MISTRALRS_NO_FAST_MMQ").is_err()
+                && fast_mmq::batch_supported(q.dtype(), flat_batch, arch)
             {
                 return Ok(Some(fast_mmq::plain(q, a)?));
+            }
+
+            // Without MMQ, MMVQ still covers every batch its launchers take.
+            if flat_batch <= fast_mmvq::MMVQ_MAX_BATCH && mmvq_allowed {
+                return Ok(Some(fast_mmvq::plain(q, a)?));
             }
 
             return Ok(None);

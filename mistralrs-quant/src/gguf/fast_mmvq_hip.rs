@@ -14,7 +14,7 @@ use candle_core::hip_backend::{
 };
 use candle_core::{
     quantized::{GgmlDType, QTensor},
-    DType, Device, Result, Shape, Storage, Tensor,
+    DType, Device, GpuArch, Result, Shape, Storage, Tensor,
 };
 
 use super::ffi;
@@ -58,6 +58,23 @@ pub fn supports(dtype: GgmlDType) -> bool {
 
 /// Maximum flattened batch handled by the Hip launcher table.
 pub const MMVQ_MAX_BATCH: usize = 8;
+
+/// Largest flattened batch `dtype` should run on mmvq; larger batches go to MMQ when it is
+/// available. On RDNA3 discrete GPUs (gfx110x) the multi-column mmvq kernels unpack the weights
+/// again for every column and slow down almost linearly with the batch, while MMQ stays flat.
+/// gfx1102, 7B shapes at M = 6 (a speculative verify): Q4_K 18944x3584 949 -> 279 us,
+/// Q6_K 530 -> 389 us, Q8_0 3584x18944 393 -> 374 us; at M = 2 (Q4_K) and M = 4 (Q6_K, Q8_0)
+/// the two are even.
+pub fn max_batch(dtype: GgmlDType, arch: GpuArch) -> usize {
+    if !matches!(arch, GpuArch::Rocm { gfx: (11, 0, _) }) {
+        return MMVQ_MAX_BATCH;
+    }
+    match dtype {
+        GgmlDType::Q4K => 2,
+        GgmlDType::Q6K | GgmlDType::Q8_0 => 4,
+        _ => MMVQ_MAX_BATCH,
+    }
+}
 
 struct WorkspaceSlot {
     slice: CudaSlice<u8>,
@@ -1237,11 +1254,13 @@ mod tests {
         Tensor::from_vec(values, (m, k), &Device::Cpu)
     }
 
-    // Decode (M = 1, 4: mmvq) and prefill-sized (M = 32) GGUF matmuls at the
-    // Qwen2.5-3B/7B reduction sizes, through the real dispatch, F32 in and out.
+    // Decode (M = 1, 4), speculative-verify (M = 6) and prefill-sized (M = 32) GGUF
+    // matmuls at the Qwen2.5-3B/7B reduction sizes, through the real dispatch, F32 in
+    // and out.
     #[test]
     fn hip_gguf_matmul_matches_f64_reference_at_model_sizes() -> Result<()> {
         let hip = Device::new_hip(0)?;
+        let arch = crate::gguf::fast_mmq::device_arch(&hip)?;
         const ROWS: usize = 512;
         for dtype in [
             GgmlDType::Q4_0,
@@ -1263,7 +1282,7 @@ mod tests {
                     q_weight: w.clone(),
                     b: None,
                 })?;
-                for m in [1, 4, 32] {
+                for m in [1, 4, 6, 32] {
                     let xs = q8_1_exact_input(m, k)?;
                     let expected = xs.to_dtype(DType::F64)?.matmul(&w_ref.t()?)?;
                     let got = layer
@@ -1273,9 +1292,14 @@ mod tests {
                         .to_dtype(DType::F64)?;
                     let err = (got - &expected)?.abs()?.max_all()?.to_scalar::<f64>()?;
                     let scale = expected.abs()?.max_all()?.to_scalar::<f64>()?;
-                    // mmvq (m <= 8) lands at ~5e-7. The MMQ batch path, which this
-                    // test only watches, measured 1.2-1.4e-3 on Q4_K (1e-6 elsewhere).
-                    let bound = if m <= MMVQ_MAX_BATCH { 1e-3 } else { 2e-3 };
+                    // mmvq lands at ~5e-7. MMQ, which this test only watches, measured
+                    // 1.2-1.4e-3 on Q4_K (1e-6 elsewhere): it rounds the activation block
+                    // sums to f16.
+                    let bound = if m <= max_batch(dtype, arch) {
+                        1e-3
+                    } else {
+                        2e-3
+                    };
                     assert!(
                         err / scale <= bound,
                         "{dtype:?} k={k} m={m}: max error {err} vs max |ref| {scale}"
