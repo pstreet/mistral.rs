@@ -19,6 +19,7 @@ use crate::{
 pub enum SpeculativeConfig {
     Off,
     Mtp(MtpConfig),
+    PromptLookup(super::prompt_lookup::PromptLookupConfig),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

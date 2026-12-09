@@ -195,6 +195,7 @@ pub(crate) fn build_normal_pipeline(
         dynamic_lora,
         mtp_attach_reservation_bytes,
     } = args;
+    let mut model = model;
 
     let model_metadata: Arc<dyn ModelConfigLike + Send + Sync> = Arc::new(
         crate::paged_attention::DeviceGatedConfig::new(model.model_config(), device.is_cuda()),
@@ -286,6 +287,24 @@ pub(crate) fn build_normal_pipeline(
         } else {
             (None, None, model_metadata)
         };
+
+    // Prompt lookup has no weights or state, so it can attach here rather than in the engine.
+    if let Some(config) = crate::speculative::PromptLookupConfig::from_env() {
+        if cache_engine.is_none() {
+            tracing::warn!(
+                "{} needs PagedAttention; prompt lookup stays off",
+                crate::speculative::prompt_lookup::PROMPT_LOOKUP_ENV
+            );
+        } else {
+            match model
+                .attach_speculative(crate::speculative::SpeculativeConfig::PromptLookup(config))
+            {
+                Ok(Some(info)) => model.log_speculative_attach(&info),
+                Ok(None) => {}
+                Err(err) => tracing::warn!("Prompt lookup stays off for `{model_id}`: {err}"),
+            }
+        }
+    }
 
     let max_seq_len = model.max_seq_len();
     if cache_config.is_some() {
@@ -2900,14 +2919,13 @@ impl Pipeline for NormalPipeline {
         if self.dynamic_lora.is_some() {
             candle_core::bail!("dynamic LoRA does not support speculative decoding");
         }
-        if matches!(config, crate::speculative::SpeculativeConfig::Mtp(_))
-            && self.get_metadata().cache_engine.is_none()
-        {
+        let speculative = !matches!(config, crate::speculative::SpeculativeConfig::Off);
+        if speculative && self.get_metadata().cache_engine.is_none() {
             candle_core::bail!(
-                "MTP speculative decoding currently requires PagedAttention for this pipeline."
+                "Speculative decoding currently requires PagedAttention for this pipeline."
             );
         }
-        if matches!(config, crate::speculative::SpeculativeConfig::Mtp(_)) {
+        if speculative {
             self.cleanup_cuda_graphs();
             self.model.disable_recurrent_decode_deferred_storage()?;
         }
