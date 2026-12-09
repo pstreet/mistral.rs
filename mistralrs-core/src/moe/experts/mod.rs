@@ -22,6 +22,8 @@ use std::sync::Arc;
 use crate::layers::Activation;
 
 pub use config::{prelog_moe_backend, ExpertProj, ExpertProjNames, MoEExpertsConfig};
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
+pub(crate) use hot_cache::HOT_FORWARDS;
 
 #[cfg(feature = "cutile")]
 use backends::CutileExpertsWeights;

@@ -1087,6 +1087,9 @@ pub(crate) async fn apply_quant_resolution(
     } else if let Some(layers) = device.n_cpu_moe {
         mistralrs_core::set_cpu_moe_layers(layers);
     }
+    if let Some(mb) = device.moe_hot_cache_mb {
+        mistralrs_core::set_expert_hot_cache_bytes(mb << 20);
+    }
     if let Some(format) = model_format_mut(model_type) {
         format.normalize()?;
     }

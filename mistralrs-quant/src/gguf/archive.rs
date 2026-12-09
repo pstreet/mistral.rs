@@ -702,6 +702,27 @@ impl GgufArchive {
         }
     }
 
+    /// Once the weights are loaded: release the host shards when asked to
+    /// (`MISTRALRS_GGUF_DROP_HOST_AFTER_LOAD=1`), else mark the mappings as read at random.
+    pub fn finish_load(&self) {
+        match Self::drop_host_after_load_enabled() {
+            true => self.release_host_shards(),
+            false => self.advise_random(),
+        }
+    }
+
+    /// MADV_RANDOM on the mapped shards: the load copied the weights out, so a later read (a
+    /// lazy tensor, a re-read) faults in only its own pages, with no read-ahead around them.
+    /// Best effort, like the page-cache eviction.
+    pub fn advise_random(&self) {
+        #[cfg(unix)]
+        for storage in &self.shard_storage {
+            if let ShardStorage::Mmap(mmap) = &*storage.read().unwrap() {
+                let _ = mmap.advise(memmap2::Advice::Random);
+            }
+        }
+    }
+
     pub fn release_host_shards(&self) {
         for index in 0..self.shard_storage.len() {
             self.release_host_shard(index);
@@ -2315,6 +2336,58 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// The `VmFlags` of the mapping of this process that holds `addr` (`rr`: MADV_RANDOM).
+    #[cfg(target_os = "linux")]
+    fn vm_flags(addr: usize) -> String {
+        let smaps = fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut inside = false;
+        for line in smaps.lines() {
+            let range = line.split_whitespace().next().unwrap_or("");
+            if let Some((start, end)) = range.split_once('-') {
+                if let (Ok(start), Ok(end)) = (
+                    usize::from_str_radix(start, 16),
+                    usize::from_str_radix(end, 16),
+                ) {
+                    inside = (start..end).contains(&addr);
+                    continue;
+                }
+            }
+            if inside {
+                if let Some(flags) = line.strip_prefix("VmFlags:") {
+                    return flags.trim().to_string();
+                }
+            }
+        }
+        panic!("no mapping holds 0x{addr:x}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn advise_random_marks_the_mapped_shards_and_keeps_them_readable() -> Result<()> {
+        let file = write_test_gguf(
+            &base_metadata(),
+            &[TestTensor {
+                name: "blk.0.weight",
+                shape: vec![8],
+                dtype: 0,
+                data: vec![4; 32],
+                offset: None,
+            }],
+            DEFAULT_ALIGNMENT,
+        );
+        let archive = GgufArchive::open_file(file.path())?;
+        let addr = match &*archive.shard_storage[0].read().unwrap() {
+            ShardStorage::Mmap(mmap) => mmap.as_ptr() as usize,
+            _ => return Ok(()), // MISTRALRS_GGUF_NO_MMAP=1: nothing is mapped
+        };
+        let random = |flags: String| flags.split_whitespace().any(|f| f == "rr");
+        assert!(!random(vm_flags(addr)), "{}", vm_flags(addr));
+        archive.advise_random();
+        assert!(random(vm_flags(addr)), "{}", vm_flags(addr));
+        assert_eq!(archive.tensor_data("blk.0.weight")?.bytes(), &[4; 32][..]);
+        Ok(())
     }
 
     #[test]

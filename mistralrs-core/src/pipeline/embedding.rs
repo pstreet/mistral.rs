@@ -844,9 +844,7 @@ impl Loader for EmbeddingLoader {
         };
 
         if let Some(ctx) = &embedding_gguf {
-            if mistralrs_quant::GgufArchive::drop_host_after_load_enabled() {
-                ctx.archive.release_host_shards();
-            }
+            ctx.archive.finish_load();
         }
 
         let tokenizer = match &embedding_gguf {

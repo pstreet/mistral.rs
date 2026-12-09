@@ -165,7 +165,7 @@ pub mod model_metadata;
 mod models;
 mod paged_attention;
 pub use host_embedding::set_cpu_embeddings;
-pub use moe::{cpu_moe_layers, set_cpu_moe_layers, CPU_MOE_ALL_LAYERS};
+pub use moe::{cpu_moe_layers, set_cpu_moe_layers, set_expert_hot_cache_bytes, CPU_MOE_ALL_LAYERS};
 mod perf_flags;
 mod pipeline;
 pub use pipeline::set_override_prefill_chunk_size;

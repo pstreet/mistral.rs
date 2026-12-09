@@ -754,9 +754,7 @@ impl GGUFLoader {
             in_situ_quant,
             paged_attn_config,
         )?;
-        if mistralrs_quant::GgufArchive::drop_host_after_load_enabled() {
-            archive.release_host_shards();
-        }
+        archive.finish_load();
         Ok(pipeline)
     }
 
@@ -840,9 +838,7 @@ impl GGUFLoader {
             in_situ_quant,
             paged_attn_config,
         )?;
-        if mistralrs_quant::GgufArchive::drop_host_after_load_enabled() {
-            archive.release_host_shards();
-        }
+        archive.finish_load();
         Ok(pipeline)
     }
 
@@ -995,9 +991,7 @@ impl GGUFLoader {
             in_situ_quant,
             paged_attn_config,
         )?;
-        if mistralrs_quant::GgufArchive::drop_host_after_load_enabled() {
-            archive.release_host_shards();
-        }
+        archive.finish_load();
         Ok(pipeline)
     }
 
