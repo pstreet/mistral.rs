@@ -25,11 +25,7 @@ use crate::{
         NormalLoadingMetadata, NormalModel,
     },
     serde_default_fn,
-    speculative::{
-        PromptLookupConfig, PromptLookupGraphState, SpeculativeAttachInfo, SpeculativeBatchPlan,
-        SpeculativeConfig, SpeculativeGraphState, SpeculativeProposalBatch,
-        SpeculativeProposeBatchCtx, SpeculativeTargetMixin,
-    },
+    speculative::PromptLookupConfig,
     utils::{progress::NiceProgressBar, unvarbuilder::UnVarBuilder},
 };
 
@@ -646,46 +642,7 @@ impl IsqModel for Model {
     }
 }
 
-impl SpeculativeTargetMixin for Model {
-    fn attach_speculative(
-        &mut self,
-        config: SpeculativeConfig,
-    ) -> Result<Option<SpeculativeAttachInfo>> {
-        match config {
-            SpeculativeConfig::Off => {
-                self.prompt_lookup = None;
-                Ok(None)
-            }
-            SpeculativeConfig::PromptLookup(config) => {
-                self.prompt_lookup = Some(config);
-                Ok(Some(config.attach_info()))
-            }
-            SpeculativeConfig::Mtp(_) => {
-                candle_core::bail!("Qwen2 has no MTP head; use prompt lookup instead.")
-            }
-        }
-    }
-
-    fn has_speculative_proposer(&self) -> bool {
-        self.prompt_lookup.is_some()
-    }
-
-    fn speculative_plan(&self, _batch_size: usize) -> Option<SpeculativeBatchPlan> {
-        self.prompt_lookup.as_ref().map(PromptLookupConfig::plan)
-    }
-
-    fn speculative_propose(
-        &mut self,
-        ctx: SpeculativeProposeBatchCtx<'_>,
-    ) -> Result<Option<SpeculativeProposalBatch>> {
-        Ok(self.prompt_lookup.map(|config| config.propose(&ctx)))
-    }
-
-    fn take_speculative_graph_state(&self) -> Option<Box<dyn SpeculativeGraphState>> {
-        self.prompt_lookup
-            .map(|_| Box::new(PromptLookupGraphState) as Box<dyn SpeculativeGraphState>)
-    }
-}
+crate::speculative::prompt_lookup::prompt_lookup_target!(Model, "Qwen2");
 
 impl NormalModel for Model {
     fn forward(

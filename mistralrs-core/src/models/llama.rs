@@ -314,6 +314,7 @@ pub struct Llama {
     device: Device,
     mapper: Box<dyn DeviceMapper + Send + Sync>,
     cfg: ModelConfigMetadata,
+    prompt_lookup: Option<crate::speculative::PromptLookupConfig>,
 }
 
 impl Llama {
@@ -442,6 +443,7 @@ impl Llama {
         })?;
 
         Ok(Self {
+            prompt_lookup: None,
             wte,
             blocks,
             ln_f,
@@ -538,7 +540,7 @@ impl IsqModel for Llama {
     }
 }
 
-impl crate::speculative::SpeculativeTargetMixin for Llama {}
+crate::speculative::prompt_lookup::prompt_lookup_target!(Llama, "Llama");
 
 impl NormalModel for Llama {
     fn forward(

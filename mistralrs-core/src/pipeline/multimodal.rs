@@ -1445,6 +1445,13 @@ impl Loader for MultimodalLoader {
         #[cfg(any(feature = "cuda", feature = "rocm"))]
         super::synchronize_cuda_contexts(&device, pipeline_mapper.as_ref())?;
 
+        let mut model = model;
+        crate::speculative::prompt_lookup::attach_from_env(
+            &mut *model,
+            cache_engine.is_some(),
+            &self.model_id,
+        );
+
         let max_seq_len = model.max_seq_len();
         if cache_config.is_some() {
             tracing::info!(
@@ -2918,14 +2925,13 @@ impl Pipeline for MultimodalPipeline {
         if self.dynamic_lora.is_some() {
             candle_core::bail!("dynamic LoRA does not support speculative decoding");
         }
-        if matches!(config, crate::speculative::SpeculativeConfig::Mtp(_))
-            && self.get_metadata().cache_engine.is_none()
-        {
+        let speculative = !matches!(config, crate::speculative::SpeculativeConfig::Off);
+        if speculative && self.get_metadata().cache_engine.is_none() {
             candle_core::bail!(
-                "MTP speculative decoding currently requires PagedAttention for this pipeline."
+                "Speculative decoding currently requires PagedAttention for this pipeline."
             );
         }
-        if matches!(config, crate::speculative::SpeculativeConfig::Mtp(_)) {
+        if speculative {
             self.cleanup_cuda_graphs();
             self.model.disable_recurrent_decode_deferred_storage()?;
         }

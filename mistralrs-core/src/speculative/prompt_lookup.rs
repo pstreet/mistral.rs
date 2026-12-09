@@ -125,6 +125,90 @@ impl SpeculativeGraphState for PromptLookupGraphState {
     }
 }
 
+/// Attaches prompt lookup when `MISTRALRS_PROMPT_LOOKUP` asks for it. It has no weights or state,
+/// so it attaches when the pipeline is built; a model or cache that cannot run it says so in one
+/// line instead of ignoring the variable.
+pub(crate) fn attach_from_env<M: super::SpeculativeTargetMixin + ?Sized>(
+    model: &mut M,
+    paged: bool,
+    model_id: &str,
+) {
+    let Some(config) = PromptLookupConfig::from_env() else {
+        return;
+    };
+    if !paged {
+        tracing::warn!("{PROMPT_LOOKUP_ENV} needs PagedAttention; prompt lookup stays off");
+        return;
+    }
+    match model.attach_speculative(super::SpeculativeConfig::PromptLookup(config)) {
+        Ok(Some(info)) => model.log_speculative_attach(&info),
+        Ok(None) => {}
+        Err(err) => tracing::warn!("Prompt lookup stays off for `{model_id}`: {err}"),
+    }
+}
+
+/// `SpeculativeTargetMixin` for a model whose only proposer is prompt lookup, kept in a
+/// `prompt_lookup: Option<PromptLookupConfig>` field. The generic driver verifies the drafts on
+/// the paged cache and rolls rejected rows back, so the model's forward only has to take a
+/// `q_len = n + 1` decode step.
+macro_rules! prompt_lookup_target {
+    ($model:ty, $name:literal) => {
+        impl $crate::speculative::SpeculativeTargetMixin for $model {
+            fn attach_speculative(
+                &mut self,
+                config: $crate::speculative::SpeculativeConfig,
+            ) -> candle_core::Result<Option<$crate::speculative::SpeculativeAttachInfo>> {
+                match config {
+                    $crate::speculative::SpeculativeConfig::Off => {
+                        self.prompt_lookup = None;
+                        Ok(None)
+                    }
+                    $crate::speculative::SpeculativeConfig::PromptLookup(config) => {
+                        self.prompt_lookup = Some(config);
+                        Ok(Some(config.attach_info()))
+                    }
+                    $crate::speculative::SpeculativeConfig::Mtp(_) => {
+                        candle_core::bail!(concat!(
+                            $name,
+                            " has no MTP head; use prompt lookup instead."
+                        ))
+                    }
+                }
+            }
+
+            fn has_speculative_proposer(&self) -> bool {
+                self.prompt_lookup.is_some()
+            }
+
+            fn speculative_plan(
+                &self,
+                _batch_size: usize,
+            ) -> Option<$crate::speculative::SpeculativeBatchPlan> {
+                self.prompt_lookup
+                    .as_ref()
+                    .map($crate::speculative::PromptLookupConfig::plan)
+            }
+
+            fn speculative_propose(
+                &mut self,
+                ctx: $crate::speculative::SpeculativeProposeBatchCtx<'_>,
+            ) -> candle_core::Result<Option<$crate::speculative::SpeculativeProposalBatch>> {
+                Ok(self.prompt_lookup.map(|config| config.propose(&ctx)))
+            }
+
+            fn take_speculative_graph_state(
+                &self,
+            ) -> Option<Box<dyn $crate::speculative::SpeculativeGraphState>> {
+                self.prompt_lookup.map(|_| {
+                    Box::new($crate::speculative::PromptLookupGraphState)
+                        as Box<dyn $crate::speculative::SpeculativeGraphState>
+                })
+            }
+        }
+    };
+}
+pub(crate) use prompt_lookup_target;
+
 #[cfg(test)]
 mod tests {
     use super::{lookup, PromptLookupConfig};

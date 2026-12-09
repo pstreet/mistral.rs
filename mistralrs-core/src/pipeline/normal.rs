@@ -288,23 +288,11 @@ pub(crate) fn build_normal_pipeline(
             (None, None, model_metadata)
         };
 
-    // Prompt lookup has no weights or state, so it can attach here rather than in the engine.
-    if let Some(config) = crate::speculative::PromptLookupConfig::from_env() {
-        if cache_engine.is_none() {
-            tracing::warn!(
-                "{} needs PagedAttention; prompt lookup stays off",
-                crate::speculative::prompt_lookup::PROMPT_LOOKUP_ENV
-            );
-        } else {
-            match model
-                .attach_speculative(crate::speculative::SpeculativeConfig::PromptLookup(config))
-            {
-                Ok(Some(info)) => model.log_speculative_attach(&info),
-                Ok(None) => {}
-                Err(err) => tracing::warn!("Prompt lookup stays off for `{model_id}`: {err}"),
-            }
-        }
-    }
+    crate::speculative::prompt_lookup::attach_from_env(
+        &mut *model,
+        cache_engine.is_some(),
+        &model_id,
+    );
 
     let max_seq_len = model.max_seq_len();
     if cache_config.is_some() {
