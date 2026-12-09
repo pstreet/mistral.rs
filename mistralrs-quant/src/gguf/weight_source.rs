@@ -14,7 +14,7 @@ use crate::{
 };
 
 const DIRECT_GGUF_DTYPES: &str =
-    "F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, and Q2_K through Q8_K";
+    "F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q2_K through Q8_K, and the i-quants \n     IQ1_S through IQ4_XS";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum GgufTensorBinding {
@@ -1415,10 +1415,10 @@ mod tests {
         bytes.extend_from_slice(&2u32.to_le_bytes());
         bytes.extend_from_slice(&256u64.to_le_bytes());
         bytes.extend_from_slice(&1u64.to_le_bytes());
-        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&34u32.to_le_bytes());
         bytes.extend_from_slice(&0u64.to_le_bytes());
         bytes.resize(align(bytes.len(), 32), 0);
-        bytes.extend_from_slice(&[0; 66]);
+        bytes.extend_from_slice(&[0; 54]);
         bytes.resize(align(bytes.len(), 32), 0);
 
         let mut file = NamedTempFile::new().map_err(Error::wrap)?;
@@ -2034,10 +2034,10 @@ mod tests {
             GgufTensorBinding::tensor("unsupported.weight"),
         );
         let error = GgufWeightSource::new(archive, &bindings, DType::F32)
-            .expect_err("IQ2_XXS must be rejected before model construction")
+            .expect_err("TQ1_0 must be rejected before model construction")
             .to_string();
         assert!(error.contains("unsupported.weight"));
-        assert!(error.contains("IQ2_XXS (16)"));
+        assert!(error.contains("TQ1_0 (34)"));
         assert!(error.contains("Q2_K through Q8_K"));
         Ok(())
     }

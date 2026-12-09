@@ -27,6 +27,8 @@ pub mod fast_mmvq_cuda;
 mod ffi;
 #[cfg(feature = "cuda")]
 pub(crate) mod ffi_cuda;
+mod iq_repack;
+pub use iq_repack::repack_target as gguf_iq_repack_target;
 #[cfg(all(feature = "cuda", has_marlin_kernels))]
 mod packed_affine;
 mod weight_source;
@@ -86,6 +88,15 @@ fn ggml_dtype_to_uqff_code(dtype: GgmlDType) -> u32 {
         GgmlDType::Q5K => 13,
         GgmlDType::Q6K => 14,
         GgmlDType::Q8K => 15,
+        GgmlDType::IQ2XXS => 16,
+        GgmlDType::IQ2XS => 17,
+        GgmlDType::IQ3XXS => 18,
+        GgmlDType::IQ1S => 19,
+        GgmlDType::IQ4NL => 20,
+        GgmlDType::IQ3S => 21,
+        GgmlDType::IQ2S => 22,
+        GgmlDType::IQ4XS => 23,
+        GgmlDType::IQ1M => 29,
         GgmlDType::BF16 => 30,
     }
 }
@@ -106,6 +117,15 @@ fn ggml_dtype_from_uqff_code(dtype: u32) -> Result<GgmlDType> {
         13 => Ok(GgmlDType::Q5K),
         14 => Ok(GgmlDType::Q6K),
         15 => Ok(GgmlDType::Q8K),
+        16 => Ok(GgmlDType::IQ2XXS),
+        17 => Ok(GgmlDType::IQ2XS),
+        18 => Ok(GgmlDType::IQ3XXS),
+        19 => Ok(GgmlDType::IQ1S),
+        20 => Ok(GgmlDType::IQ4NL),
+        21 => Ok(GgmlDType::IQ3S),
+        22 => Ok(GgmlDType::IQ2S),
+        23 => Ok(GgmlDType::IQ4XS),
+        29 => Ok(GgmlDType::IQ1M),
         30 => Ok(GgmlDType::BF16),
         _ => candle_core::bail!("unknown dtype for quantized weight tensor {dtype}"),
     }

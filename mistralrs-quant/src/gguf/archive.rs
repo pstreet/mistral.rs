@@ -13,6 +13,10 @@ use byteorder::{BigEndian, ByteOrder, LittleEndian};
 use candle_core::{
     quantized::{
         gguf_file::Value,
+        iq_quants::{
+            BlockIQ1m, BlockIQ1s, BlockIQ2s, BlockIQ2xs, BlockIQ2xxs, BlockIQ3s, BlockIQ3xxs,
+            BlockIQ4nl, BlockIQ4xs,
+        },
         k_quants::{
             BlockQ2K, BlockQ3K, BlockQ4K, BlockQ4_0, BlockQ4_1, BlockQ5K, BlockQ5_0, BlockQ5_1,
             BlockQ6K, BlockQ8K, BlockQ8_0, BlockQ8_1,
@@ -208,6 +212,15 @@ impl GgufDType {
             13 => GgmlDType::Q5K,
             14 => GgmlDType::Q6K,
             15 => GgmlDType::Q8K,
+            16 => GgmlDType::IQ2XXS,
+            17 => GgmlDType::IQ2XS,
+            18 => GgmlDType::IQ3XXS,
+            19 => GgmlDType::IQ1S,
+            20 => GgmlDType::IQ4NL,
+            21 => GgmlDType::IQ3S,
+            22 => GgmlDType::IQ2S,
+            23 => GgmlDType::IQ4XS,
+            29 => GgmlDType::IQ1M,
             30 => GgmlDType::BF16,
             raw => candle_core::bail!("GGUF dtype {raw} is not supported by Candle"),
         };
@@ -754,15 +767,18 @@ pub(super) fn qtensor_from_gguf_data(
             data.len()
         );
     }
-    let storage = if data.as_ptr().align_offset(ggml_dtype_alignment(dtype)) == 0 {
-        qstorage_from_data(data, device, dtype)?
+    let mut aligned: Vec<u128>;
+    let data = if data.as_ptr().align_offset(ggml_dtype_alignment(dtype)) == 0 {
+        data
     } else {
-        let mut aligned = vec![0u128; data.len().div_ceil(size_of::<u128>())];
-        let bytes = bytemuck::cast_slice_mut(&mut aligned);
-        bytes[..data.len()].copy_from_slice(data);
-        qstorage_from_data(&bytes[..data.len()], device, dtype)?
+        aligned = vec![0u128; data.len().div_ceil(size_of::<u128>())];
+        bytemuck::cast_slice_mut::<u128, u8>(&mut aligned)[..data.len()].copy_from_slice(data);
+        &bytemuck::cast_slice::<u128, u8>(&aligned)[..data.len()]
     };
-    QTensor::new(storage, dims)
+    if dtype.is_iq() && !device.is_cpu() {
+        return super::iq_repack::repack(dtype, data, dims, device);
+    }
+    QTensor::new(qstorage_from_data(data, device, dtype)?, dims)
 }
 
 const fn ggml_dtype_alignment(dtype: GgmlDType) -> usize {
@@ -782,6 +798,15 @@ const fn ggml_dtype_alignment(dtype: GgmlDType) -> usize {
         GgmlDType::Q6K => align_of::<BlockQ6K>(),
         GgmlDType::Q8K => align_of::<BlockQ8K>(),
         GgmlDType::BF16 => align_of::<bf16>(),
+        GgmlDType::IQ2XXS => align_of::<BlockIQ2xxs>(),
+        GgmlDType::IQ2XS => align_of::<BlockIQ2xs>(),
+        GgmlDType::IQ3XXS => align_of::<BlockIQ3xxs>(),
+        GgmlDType::IQ1S => align_of::<BlockIQ1s>(),
+        GgmlDType::IQ4NL => align_of::<BlockIQ4nl>(),
+        GgmlDType::IQ3S => align_of::<BlockIQ3s>(),
+        GgmlDType::IQ2S => align_of::<BlockIQ2s>(),
+        GgmlDType::IQ4XS => align_of::<BlockIQ4xs>(),
+        GgmlDType::IQ1M => align_of::<BlockIQ1m>(),
     }
 }
 
@@ -1613,6 +1638,15 @@ mod tests {
             (13, GgmlDType::Q5K),
             (14, GgmlDType::Q6K),
             (15, GgmlDType::Q8K),
+            (16, GgmlDType::IQ2XXS),
+            (17, GgmlDType::IQ2XS),
+            (18, GgmlDType::IQ3XXS),
+            (19, GgmlDType::IQ1S),
+            (20, GgmlDType::IQ4NL),
+            (21, GgmlDType::IQ3S),
+            (22, GgmlDType::IQ2S),
+            (23, GgmlDType::IQ4XS),
+            (29, GgmlDType::IQ1M),
             (30, GgmlDType::BF16),
         ] {
             let catalog = GgufDType::new(raw);
@@ -1746,7 +1780,8 @@ mod tests {
         assert_eq!(iq.dtype().raw(), 16);
         assert_eq!(iq.byte_len(), Some(66));
         assert_eq!(archive.tensor_data(iq.name())?.bytes().len(), 66);
-        assert!(archive.load_qtensor(iq.name(), &Device::Cpu).is_err());
+        let loaded = archive.load_qtensor(iq.name(), &Device::Cpu)?;
+        assert_eq!(loaded.dtype(), GgmlDType::IQ2XXS);
 
         let future = archive.tensor_info("future.weight")?;
         assert_eq!(future.dtype().raw(), 999);

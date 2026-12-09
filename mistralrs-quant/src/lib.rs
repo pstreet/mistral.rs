@@ -222,6 +222,7 @@ pub use gguf::fast_mmq_cuda::{
     grouped_cuda, grouped_from_glu_packed_cuda, grouped_from_glu_pair_cuda,
     grouped_from_glu_sorted_pair_cuda, grouped_pair_cuda, grouped_pair_packed_cuda,
 };
+pub use gguf::gguf_iq_repack_target;
 pub use gguf::GgufMatMul;
 pub use gguf::{
     GgufBindingMap, GgufBindingResolver, GgufTensorBackend, GgufTensorBinding, GgufWeightSource,
@@ -1217,9 +1218,7 @@ impl TryFrom<GgmlDType> for IsqType {
             GgmlDType::Q8_0 => Ok(Self::Q8_0),
             GgmlDType::Q8_1 => Ok(Self::Q8_1),
             GgmlDType::Q8K => Ok(Self::Q8K),
-            GgmlDType::BF16 | GgmlDType::F32 | GgmlDType::F16 => {
-                candle_core::bail!("Expected valid GGML ISQ type.")
-            }
+            _ => candle_core::bail!("Expected valid GGML ISQ type."),
         }
     }
 }
