@@ -13,6 +13,12 @@ use tracing::{info, warn};
 
 use super::DeviceMappedModelLoader;
 
+/// What a GPU holds after loading beyond the weights, the KV pool and the predicted activations
+/// (runtime context, kernel modules, BLAS workspaces, layers that differ from `blk.0`): 0.9 to
+/// 1.25 GB measured on Qwen3-30B-A3B, gfx1102. Charged when the automatic `--n-cpu-moe` picks N,
+/// so the KV pool keeps the requested context; erring high costs one more expert layer in RAM.
+const CPU_MOE_RUNTIME_RESERVE_BYTES: usize = 3 << 29;
+
 fn saturating_memory_sum<const N: usize>(parts: [usize; N]) -> usize {
     parts
         .into_iter()
@@ -194,7 +200,6 @@ pub fn get_device_layers(
         None
     };
 
-    let mut remaining = total_model_size_in_bytes;
     let max_seq_len = match params {
         AutoDeviceMapParams::Text { max_seq_len, .. }
         | AutoDeviceMapParams::Multimodal { max_seq_len, .. } => *max_seq_len,
@@ -209,6 +214,87 @@ pub fn get_device_layers(
     let base_device_memory_reservation_bytes = paged_attn_config
         .as_ref()
         .map_or(0, |config| config.base_device_memory_reservation_bytes);
+
+    // Routed experts of the trailing `--n-cpu-moe` layers stay in RAM, on no mapped device.
+    let expert_bytes = loader.routed_expert_sizes_in_bytes(config, &layer_sizes_in_bytes)?;
+    let expert_bytes = if expert_bytes.len() == layer_sizes_in_bytes.len()
+        && expert_bytes.iter().any(|&bytes| bytes > 0)
+    {
+        expert_bytes
+    } else {
+        Vec::new()
+    };
+    // Unset by the user: when the weights and the KV cache of the requested context exceed the
+    // primary GPU (embeddings in RAM counted, they leave first), keep the routed experts of the
+    // fewest trailing layers in RAM. Decided before the KV budget, which then sees the GPU share.
+    if crate::moe::cpu_moe_auto_allowed() && !expert_bytes.is_empty() {
+        if let Some(primary) = devices.first().filter(|device| !device.is_cpu()) {
+            let memory = MemoryUsage.query(primary)?;
+            let mut cap = device_memory_cap(memory.available(), primary);
+            // A Utilization pool is sized after loading from `f` of the total minus the runtime
+            // floor and what is in use: weights and KV must fit that, not only the free memory.
+            if let Some(MemoryGpuConfig::Utilization(f)) =
+                paged_attn_config.as_ref().map(|c| c.mem_gpu)
+            {
+                let total = memory.total();
+                let in_use = total.saturating_sub(memory.available());
+                let pool_target = ((total as f64 * f64::from(f)) as usize)
+                    .saturating_sub(total / 100 * UTILIZATION_RUNTIME_RESERVE_PERCENT)
+                    .saturating_sub(in_use);
+                cap = cap.min(pool_target);
+            }
+            let act_bits = dtype.size_in_bytes() * 8;
+            let (k_bits, v_bits) = paged_attn_config
+                .as_ref()
+                .map_or((act_bits, act_bits), |c| {
+                    (
+                        c.k_type().bits_per_elem(dtype),
+                        c.v_type().bits_per_elem(dtype),
+                    )
+                });
+            let context_kv = model_cfg.kv_cache_bytes_per_token(k_bits, v_bits)
+                * max_seq_len.min(model_cfg.max_seq_len())
+                * max_batch_size;
+            let embeddings_in_ram =
+                match crate::host_embedding::enabled() || crate::host_embedding::auto_allowed() {
+                    true => host_embedding_bytes,
+                    false => 0,
+                };
+            let required = saturating_memory_sum([
+                total_model_size_in_bytes,
+                non_mapped_max.max(mapped_max),
+                context_kv,
+                base_device_memory_reservation_bytes,
+                CPU_MOE_RUNTIME_RESERVE_BYTES,
+            ])
+            .saturating_sub(embeddings_in_ram);
+            if required > cap {
+                if let Some(layers) =
+                    crate::moe::min_cpu_moe_layers_to_fit(&expert_bytes, required, cap)
+                {
+                    info!(
+                        "The model fits on {} with the routed experts of the last {layers} layers ({} MB) in RAM: enabling --n-cpu-moe {layers}.",
+                        primary.device_pretty_repr(),
+                        b_to_mb!(crate::moe::cpu_moe_offloaded_bytes(&expert_bytes, layers)),
+                    );
+                    crate::moe::set_cpu_moe_layers(layers);
+                }
+            }
+        }
+    }
+    let cpu_moe_layers = crate::moe::cpu_moe_layers();
+    let skip = expert_bytes.len().saturating_sub(cpu_moe_layers);
+    for (size, experts) in layer_sizes_in_bytes
+        .iter_mut()
+        .zip(&expert_bytes)
+        .skip(skip)
+    {
+        *size = size.saturating_sub(*experts);
+    }
+    let device_weight_bytes = total_model_size_in_bytes.saturating_sub(
+        crate::moe::cpu_moe_offloaded_bytes(&expert_bytes, cpu_moe_layers),
+    );
+    let mut remaining = device_weight_bytes;
     // Per-layer KV bytes the mapped stack must reserve (paged pools: one
     // layer's share of the block budget; dense fallback: full layer cache).
     let kv_bytes_per_layer = match paged_attn_config {
@@ -319,7 +405,7 @@ pub fn get_device_layers(
                 &devices[0],
                 &devices.iter().map(|d| Some(d.clone())).collect::<Vec<_>>(),
                 true,
-                Some(total_model_size_in_bytes),
+                Some(device_weight_bytes),
                 Some(max_seq_len * max_batch_size),
                 cfg.fit_ctx,
             )?;

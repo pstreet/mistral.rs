@@ -4794,13 +4794,15 @@ pub(crate) fn is_cuda_graph_device(device: &candle_core::Device) -> bool {
 
 /// A decode graph captures the whole forward on the GPU stream. A layer the
 /// mapper puts on the host copies activations to the CPU mid-forward, which
-/// capture forbids, so models split across GPU and CPU decode eagerly.
+/// capture forbids, so models split across GPU and CPU decode eagerly. Routed experts kept in
+/// RAM (`--n-cpu-moe`) make the same hop inside every offloaded MoE block.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) fn decode_graphs_fit_mapping(mapper: &dyn crate::device_map::DeviceMapper) -> bool {
-    let fits = mapper.get_unique_devices().iter().all(is_cuda_graph_device);
+    let fits = mapper.get_unique_devices().iter().all(is_cuda_graph_device)
+        && !crate::moe::cpu_moe_placed();
     if !fits && cuda_decode_graphs_enabled() {
         mistralrs_quant::log::once_log_info(
-            "Decode graphs are off for this model: some layers run on the CPU.",
+            "Decode graphs are off for this model: some layers or MoE experts run on the CPU.",
         );
     }
     fits

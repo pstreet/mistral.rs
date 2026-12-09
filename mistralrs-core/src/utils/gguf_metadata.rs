@@ -388,6 +388,26 @@ impl DeviceMappedModelLoader for GgufDeviceMapLoaderInner<'_, '_> {
             DType::F32
         ))
     }
+    fn routed_expert_sizes_in_bytes(
+        &self,
+        config: &str,
+        _layer_sizes_in_bytes: &[usize],
+    ) -> Result<Vec<usize>> {
+        // Stacked `ffn_*_exps` tensors; legacy per-expert Mixtral files count as dense.
+        let size = |name: String| {
+            self.model
+                .tensor_info(&name)
+                .map_or(0, |t| tensor_info_size_in_bytes!(t))
+        };
+        Ok((0..self.num_layers(config)?)
+            .map(|layer| {
+                ["gate", "up", "down"]
+                    .iter()
+                    .map(|proj| size(format!("blk.{layer}.ffn_{proj}_exps.weight")))
+                    .sum()
+            })
+            .collect())
+    }
     fn layer_sizes_in_bytes(
         &self,
         config: &str,
@@ -666,7 +686,11 @@ impl DeviceMappedModelLoader for GgufDeviceMapLoaderInner<'_, '_> {
 
             _ => unimplemented!(),
         };
-        Ok(vec![size_in_bytes; self.num_layers(config)?])
+        // `blk.0` stands for every layer, but quant mixes such as Q4_K_M store the routed experts
+        // of some layers in a wider type: swap in each layer's own expert bytes.
+        let experts = self.routed_expert_sizes_in_bytes(config, &[])?;
+        let shared = size_in_bytes.saturating_sub(experts.first().copied().unwrap_or(0));
+        Ok(experts.into_iter().map(|bytes| shared + bytes).collect())
     }
     fn model_config(&self, _config: &str) -> Result<Box<dyn ModelConfigLike>> {
         let model_config_metadata: ContentConfig = self.model.into();

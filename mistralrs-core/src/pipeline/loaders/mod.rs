@@ -777,6 +777,19 @@ pub trait DeviceMappedModelLoader {
         Ok(0)
     }
 
+    /// Bytes of each entry of `layer_sizes_in_bytes` held by routed MoE experts, the part
+    /// `--n-cpu-moe` keeps in RAM (0 for dense layers). Empty when the loader cannot tell: the
+    /// automatic mapper then never offloads experts.
+    // shortcut: told by GGUF, Qwen3-MoE and Mixtral only; add the other MoE loaders when their
+    // automatic placement matters.
+    fn routed_expert_sizes_in_bytes(
+        &self,
+        _config: &str,
+        _layer_sizes_in_bytes: &[usize],
+    ) -> Result<Vec<usize>> {
+        Ok(Vec::new())
+    }
+
     fn checkpoint_layer_index(&self, _config: &str, tensor_name: &str) -> Option<usize> {
         checkpoint_inventory::standard_layer_index(tensor_name)
     }

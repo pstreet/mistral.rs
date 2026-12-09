@@ -1,0 +1,117 @@
+//! `--cpu-moe` / `--n-cpu-moe N` (`MISTRALRS_CPU_MOE=1`, `MISTRALRS_N_CPU_MOE=N`): the routed
+//! experts of the last N layers stay in RAM. Attention, norms, the router and shared experts keep
+//! the layer's device; `MoEExperts::forward` sends the hidden states and the top-k routing to the
+//! CPU, runs only the selected experts there, and brings the `[batch, seq, hidden]` output back.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use candle_core::Device;
+
+/// `set_cpu_moe_layers` value that offloads every layer.
+pub const ALL_LAYERS: usize = usize::MAX;
+
+// Stores layers + 1 so that 0 means "not set, read the environment".
+static LAYERS: AtomicUsize = AtomicUsize::new(0);
+static PLACED: AtomicBool = AtomicBool::new(false);
+
+/// Routed experts of the last `layers` layers go to RAM (0 keeps them all on the GPU,
+/// [`ALL_LAYERS`] offloads every layer). Overrides the environment.
+pub fn set_cpu_moe_layers(layers: usize) {
+    LAYERS.store(layers.saturating_add(1), Ordering::Relaxed);
+}
+
+/// How many trailing layers keep their routed experts in RAM.
+pub fn cpu_moe_layers() -> usize {
+    configured().unwrap_or(0)
+}
+
+/// The automatic device mapper may pick N itself unless the flag or the environment did.
+pub(crate) fn auto_allowed() -> bool {
+    configured().is_none()
+}
+
+fn configured() -> Option<usize> {
+    match LAYERS.load(Ordering::Relaxed) {
+        0 => from_env(
+            std::env::var("MISTRALRS_CPU_MOE").ok().as_deref(),
+            std::env::var("MISTRALRS_N_CPU_MOE").ok().as_deref(),
+        ),
+        stored => Some(stored - 1),
+    }
+}
+
+fn from_env(cpu_moe: Option<&str>, n_cpu_moe: Option<&str>) -> Option<usize> {
+    if cpu_moe == Some("1") {
+        return Some(ALL_LAYERS);
+    }
+    match n_cpu_moe.and_then(|n| n.trim().parse().ok()) {
+        Some(n) => Some(n),
+        None => (cpu_moe == Some("0")).then_some(0),
+    }
+}
+
+/// Device of the routed experts of `layer_idx`: the CPU for the last N layers of an accelerator
+/// model, None (the layer's device) otherwise.
+pub(crate) fn expert_device_for(
+    layer_idx: usize,
+    num_layers: usize,
+    layer_device: &Device,
+) -> Option<Device> {
+    if layer_device.is_cpu() || layer_idx < num_layers.saturating_sub(cpu_moe_layers()) {
+        return None;
+    }
+    PLACED.store(true, Ordering::Relaxed);
+    Some(Device::Cpu)
+}
+
+/// Whether a model of this process put routed experts in RAM. A decode graph cannot capture the
+/// CPU hop, so graphs stay off for the process.
+// shortcut: process-wide, so a second model in the same server also decodes eagerly; track it per
+// pipeline if multi-model serving with --n-cpu-moe ever matters.
+pub(crate) fn placed() -> bool {
+    PLACED.load(Ordering::Relaxed)
+}
+
+/// Bytes of routed experts that `layers` trailing layers move to RAM.
+pub(crate) fn offloaded_bytes(expert_bytes_per_layer: &[usize], layers: usize) -> usize {
+    let skip = expert_bytes_per_layer.len().saturating_sub(layers);
+    expert_bytes_per_layer[skip..].iter().sum()
+}
+
+/// Fewest trailing layers whose routed experts must leave the GPU so that `required` bytes drop
+/// to `cap`; None when even every layer is not enough.
+pub(crate) fn min_layers_to_fit(
+    expert_bytes_per_layer: &[usize],
+    required: usize,
+    cap: usize,
+) -> Option<usize> {
+    (1..=expert_bytes_per_layer.len()).find(|&layers| {
+        required.saturating_sub(offloaded_bytes(expert_bytes_per_layer, layers)) <= cap
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_environment_picks_all_layers_or_a_count() {
+        assert_eq!(from_env(None, None), None);
+        assert_eq!(from_env(Some("1"), Some("3")), Some(ALL_LAYERS));
+        assert_eq!(from_env(Some("0"), Some("3")), Some(3));
+        assert_eq!(from_env(Some("0"), None), Some(0));
+        assert_eq!(from_env(None, Some("x")), None);
+    }
+
+    #[test]
+    fn the_fewest_trailing_layers_are_offloaded() {
+        let experts = [10, 10, 20, 30];
+        assert_eq!(offloaded_bytes(&experts, 1), 30);
+        assert_eq!(offloaded_bytes(&experts, ALL_LAYERS), 70);
+        assert_eq!(min_layers_to_fit(&experts, 100, 100), Some(1));
+        assert_eq!(min_layers_to_fit(&experts, 100, 70), Some(1));
+        assert_eq!(min_layers_to_fit(&experts, 100, 60), Some(2));
+        assert_eq!(min_layers_to_fit(&experts, 100, 30), Some(4));
+        assert_eq!(min_layers_to_fit(&experts, 100, 29), None);
+    }
+}

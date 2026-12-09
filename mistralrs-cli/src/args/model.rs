@@ -693,6 +693,20 @@ pub struct DeviceOptions {
     #[serde(default)]
     pub cpu_embeddings: bool,
 
+    /// Keep the routed experts of every MoE layer in RAM (also MISTRALRS_CPU_MOE=1): attention,
+    /// norms, the router and shared experts stay on the GPU; only the hidden states of each MoE
+    /// block and its top-k routing cross over.
+    #[arg(long, conflicts_with = "n_cpu_moe")]
+    #[serde(default)]
+    pub cpu_moe: bool,
+
+    /// Keep the routed experts of the last N layers in RAM (also MISTRALRS_N_CPU_MOE=N), the
+    /// first layers keep theirs on the GPU. Automatic device mapping picks the smallest N by
+    /// itself when that lets every layer fit (MISTRALRS_CPU_MOE=0 stops it).
+    #[arg(long, value_name = "N")]
+    #[serde(default)]
+    pub n_cpu_moe: Option<usize>,
+
     /// Topology YAML file for device mapping
     #[arg(long)]
     pub topology: Option<PathBuf>,

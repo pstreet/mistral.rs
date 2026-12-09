@@ -246,6 +246,7 @@ impl SparseMoeBlock {
         cfg: &Config,
         vb: ShardedVarBuilder,
         layer_device: Device,
+        layer_idx: usize,
         comm: &Arc<mistralrs_quant::Comm>,
         loading_isq: bool,
     ) -> Result<Self> {
@@ -266,7 +267,11 @@ impl SparseMoeBlock {
         };
         let moe_cfg = MoEExpertsConfig {
             num_experts: cfg.num_local_experts,
-            expert_device: None,
+            expert_device: crate::moe::expert_device_for(
+                layer_idx,
+                cfg.num_hidden_layers,
+                &layer_device,
+            ),
             expert_hot_slots: None,
             num_experts_per_tok: cfg.num_experts_per_tok,
             hidden_size: cfg.hidden_size,
@@ -363,6 +368,7 @@ impl DecoderLayer {
             cfg,
             mapper.set_device(layer_idx, vb.pp("block_sparse_moe"), loading_isq),
             layer_device,
+            layer_idx,
             comm,
             loading_isq,
         )?;

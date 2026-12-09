@@ -1081,6 +1081,12 @@ pub(crate) async fn apply_quant_resolution(
     if device_options(model_type).cpu_embeddings {
         mistralrs_core::set_cpu_embeddings(true);
     }
+    let device = device_options(model_type);
+    if device.cpu_moe {
+        mistralrs_core::set_cpu_moe_layers(mistralrs_core::CPU_MOE_ALL_LAYERS);
+    } else if let Some(layers) = device.n_cpu_moe {
+        mistralrs_core::set_cpu_moe_layers(layers);
+    }
     if let Some(format) = model_format_mut(model_type) {
         format.normalize()?;
     }

@@ -43,7 +43,7 @@ fn metadata() -> Result<NormalLoadingMetadata> {
 /// Every `*.weight` an architecture asks for exists, drawn at random on first use; optional
 /// tensors under other names (biases, scales) exist only when created by a `get`.
 #[derive(Clone)]
-struct RandomWeights(VarMap);
+pub(super) struct RandomWeights(VarMap);
 
 const NOISE: Init = Init::Randn {
     mean: 0.,
@@ -53,7 +53,7 @@ const NOISE: Init = Init::Randn {
 impl RandomWeights {
     /// Creates `name` up front: loaders that pick a layout from the known shapes (MoE experts)
     /// only see tensors that exist before the model is built.
-    fn seed(&self, name: &str, shape: &[usize]) -> Result<()> {
+    pub(super) fn seed(&self, name: &str, shape: &[usize]) -> Result<()> {
         self.0
             .get(shape, name, NOISE, DType::F32, &Device::Cpu)
             .map(drop)
@@ -62,7 +62,11 @@ impl RandomWeights {
 
 impl SimpleBackend for RandomWeights {
     fn get(&self, s: Shape, name: &str, _: Init, dtype: DType, dev: &Device) -> Result<Tensor> {
-        self.0.get(s, name, NOISE, dtype, dev)
+        // Drawn once in f32 on the CPU, so models built on other devices or dtypes share them.
+        self.0
+            .get(s, name, NOISE, DType::F32, &Device::Cpu)?
+            .to_device(dev)?
+            .to_dtype(dtype)
     }
 
     fn get_unchecked(&self, name: &str, dtype: DType, dev: &Device) -> Result<Tensor> {
@@ -172,7 +176,7 @@ fn check_normal<C: serde::de::DeserializeOwned, M: NormalModel>(
     )
 }
 
-fn base_config() -> serde_json::Value {
+pub(super) fn base_config() -> serde_json::Value {
     json!({
         "vocab_size": VOCAB,
         "hidden_size": 32,
@@ -190,11 +194,11 @@ fn base_config() -> serde_json::Value {
     })
 }
 
-fn fresh() -> RandomWeights {
+pub(super) fn fresh() -> RandomWeights {
     RandomWeights(VarMap::new())
 }
 
-fn with(mut base: serde_json::Value, extra: serde_json::Value) -> serde_json::Value {
+pub(super) fn with(mut base: serde_json::Value, extra: serde_json::Value) -> serde_json::Value {
     let object = base.as_object_mut().unwrap();
     for (key, value) in extra.as_object().unwrap() {
         object.insert(key.clone(), value.clone());

@@ -489,7 +489,9 @@ impl SparseMoeBlock {
 
         let moe_cfg = MoEExpertsConfig {
             num_experts: cfg.num_experts,
-            expert_device: cfg.expert_split_device()?,
+            expert_device: cfg.expert_split_device()?.or_else(|| {
+                crate::moe::expert_device_for(layer_idx, cfg.num_hidden_layers, &layer_device)
+            }),
             expert_hot_slots: cfg.expert_hot_slots(),
             num_experts_per_tok: cfg.num_experts_per_tok,
             hidden_size: cfg.hidden_size,

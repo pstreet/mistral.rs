@@ -26,3 +26,5 @@ pub(crate) mod smollm3;
 pub(crate) mod starcoder2;
 #[cfg(test)]
 mod multi_token_parity;
+#[cfg(all(test, feature = "rocm"))]
+mod cpu_moe_parity;
