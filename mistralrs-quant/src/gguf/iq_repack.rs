@@ -104,6 +104,21 @@ mod tests {
         data
     }
 
+    /// `[m, COLS]` activations uniform in [-1, 1), the same on every run: `randn` would make the
+    /// error, and so the test, change between runs (the CPU device ignores `set_seed`).
+    fn activations(m: usize) -> Result<Tensor> {
+        let mut lcg = 0xac7_u64;
+        let values: Vec<f32> = (0..m * COLS)
+            .map(|_| {
+                lcg = lcg
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (lcg >> 40) as f32 / (1u32 << 23) as f32 - 1.0
+            })
+            .collect();
+        Tensor::from_vec(values, (m, COLS), &Device::Cpu)
+    }
+
     /// Relative L2 error of the repacked GPU matmul against an F64 matmul of the exact
     /// i-quant weights, for `m` activation rows.
     fn repacked_matmul_error(dtype: GgmlDType, m: usize) -> Result<f64> {
@@ -115,7 +130,7 @@ mod tests {
             "CPU tensors keep their i-quant blocks"
         );
         let w64 = exact.dequantize(&Device::Cpu)?.to_dtype(DType::F64)?;
-        let x = Tensor::randn(0f32, 1f32, (m, COLS), &Device::Cpu)?;
+        let x = activations(m)?;
         let reference = x.to_dtype(DType::F64)?.matmul(&w64.t()?)?;
 
         let dev = device()?;
