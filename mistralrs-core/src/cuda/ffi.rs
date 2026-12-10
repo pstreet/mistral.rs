@@ -1267,6 +1267,7 @@ declare_kernel! {
         gate_stride_2: i64,
         gate_stride_3: i64,
         eps: f32,
+        sigmoid_gate: i32,
         dtype: i32,
         stream: i64,
     );
@@ -1291,6 +1292,7 @@ declare_kernel! {
         gate_stride_2: i64,
         gate_stride_3: i64,
         eps: f32,
+        sigmoid_gate: i32,
         stream: i64,
     );
     fused_gdn_gating(
@@ -1450,6 +1452,7 @@ declare_kernel! {
         tiled_v_heads: i32,
         value_major: i32,
         norm_eps: f32,
+        sigmoid_gate: i32,
         dtype: i32,
         state_dtype: i32,
         stream: i64,

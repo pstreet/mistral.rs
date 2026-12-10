@@ -13,18 +13,38 @@ use crate::{EmbeddingRequest, EmbeddingRequestBuilder, RequestLike, TextMessages
 // Re-export for convenience
 pub use mistralrs_core::{AddModelConfig, ModelStatus, Pipeline, SchedulerConfig};
 
-/// Gets the best device, cpu, cuda if compiled with CUDA, or Metal
+/// Gets the best device: the AMD GPU of a ROCm build (the CPU when no HIP runtime answers),
+/// cuda if compiled with CUDA, Metal, else the CPU.
 pub fn best_device(force_cpu: bool) -> Result<Device> {
     if force_cpu {
         return Ok(Device::Cpu);
     }
-    #[cfg(not(feature = "metal"))]
+    // ROCm builds: the probe that `--device` auto-selection runs (HIP 0, else the CPU).
+    #[cfg(feature = "rocm")]
+    {
+        mistralrs_core::device_spec::auto_select()
+    }
+    #[cfg(all(not(feature = "metal"), not(feature = "rocm")))]
     {
         Device::cuda_if_available(0)
     }
-    #[cfg(feature = "metal")]
+    #[cfg(all(feature = "metal", not(feature = "rocm")))]
     {
         Device::new_metal(0)
+    }
+}
+
+#[cfg(all(test, feature = "rocm"))]
+mod best_device_tests {
+    #[test]
+    fn a_rocm_build_picks_the_hip_gpu_when_its_runtime_answers() -> candle_core::Result<()> {
+        let device = super::best_device(false)?;
+        match candle_core::Device::new_hip(0) {
+            Ok(_) => assert!(device.is_hip(), "{device:?}"),
+            Err(_) => assert!(device.is_cpu(), "no HIP device: the CPU, {device:?}"),
+        }
+        assert!(super::best_device(true)?.is_cpu());
+        Ok(())
     }
 }
 

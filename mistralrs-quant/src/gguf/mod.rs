@@ -27,6 +27,8 @@ pub mod fast_mmvq_cuda;
 mod ffi;
 #[cfg(feature = "cuda")]
 pub(crate) mod ffi_cuda;
+mod iq_repack;
+pub use iq_repack::repack_target as gguf_iq_repack_target;
 #[cfg(all(feature = "cuda", has_marlin_kernels))]
 mod packed_affine;
 mod weight_source;
@@ -86,6 +88,15 @@ fn ggml_dtype_to_uqff_code(dtype: GgmlDType) -> u32 {
         GgmlDType::Q5K => 13,
         GgmlDType::Q6K => 14,
         GgmlDType::Q8K => 15,
+        GgmlDType::IQ2XXS => 16,
+        GgmlDType::IQ2XS => 17,
+        GgmlDType::IQ3XXS => 18,
+        GgmlDType::IQ1S => 19,
+        GgmlDType::IQ4NL => 20,
+        GgmlDType::IQ3S => 21,
+        GgmlDType::IQ2S => 22,
+        GgmlDType::IQ4XS => 23,
+        GgmlDType::IQ1M => 29,
         GgmlDType::BF16 => 30,
     }
 }
@@ -106,6 +117,15 @@ fn ggml_dtype_from_uqff_code(dtype: u32) -> Result<GgmlDType> {
         13 => Ok(GgmlDType::Q5K),
         14 => Ok(GgmlDType::Q6K),
         15 => Ok(GgmlDType::Q8K),
+        16 => Ok(GgmlDType::IQ2XXS),
+        17 => Ok(GgmlDType::IQ2XS),
+        18 => Ok(GgmlDType::IQ3XXS),
+        19 => Ok(GgmlDType::IQ1S),
+        20 => Ok(GgmlDType::IQ4NL),
+        21 => Ok(GgmlDType::IQ3S),
+        22 => Ok(GgmlDType::IQ2S),
+        23 => Ok(GgmlDType::IQ4XS),
+        29 => Ok(GgmlDType::IQ1M),
         30 => Ok(GgmlDType::BF16),
         _ => candle_core::bail!("unknown dtype for quantized weight tensor {dtype}"),
     }
@@ -344,23 +364,33 @@ impl GgufMatMul {
                 unreachable!("uses_fast_mmvq() requires QTensor weights")
             };
 
-            // Batch 1-8: use MMVQ (decode kernel)
-            if (1..=fast_mmvq::MMVQ_MAX_BATCH).contains(&flat_batch)
-                && std::env::var("MISTRALRS_NO_FAST_MMVQ").is_err()
-            {
+            let arch = fast_mmq::device_arch(&q.device())?;
+            let mmvq_allowed = std::env::var("MISTRALRS_NO_FAST_MMVQ").is_err();
+            // Small batches: MMVQ (decode kernel)
+            if (1..=fast_mmvq::max_batch(q.dtype(), arch)).contains(&flat_batch) && mmvq_allowed {
                 return Ok(Some(fast_mmvq::plain(q, a)?));
             }
 
-            // Batch > 8: use MMQ (prompt kernel)
-            if flat_batch > fast_mmvq::MMVQ_MAX_BATCH
-                && std::env::var("MISTRALRS_NO_FAST_MMQ").is_err()
-                && fast_mmq::batch_supported(
-                    q.dtype(),
-                    flat_batch,
-                    fast_mmq::device_arch(&q.device())?,
-                )
+            // Larger batches: MMQ (prompt kernel)
+            if std::env::var("MISTRALRS_NO_FAST_MMQ").is_err()
+                && fast_mmq::batch_supported(q.dtype(), flat_batch, arch)
             {
                 return Ok(Some(fast_mmq::plain(q, a)?));
+            }
+
+            // Past the MMQ hand-off on gfx110x: BF16 weights and a BF16 hipBLAS GEMM, which
+            // skips the F16 casts of the generic dequant path.
+            if a.dtype() == DType::BF16
+                && fast_mmq::rdna3_bf16_dequant_rows(q.dtype(), arch)
+                    .is_some_and(|rows| flat_batch > rows)
+            {
+                let w = q.dequantize_bf16(&q.device())?;
+                return Ok(Some(a.broadcast_matmul(&w.t()?)?));
+            }
+
+            // Without MMQ, MMVQ still covers every batch its launchers take.
+            if flat_batch <= fast_mmvq::MMVQ_MAX_BATCH && mmvq_allowed {
+                return Ok(Some(fast_mmvq::plain(q, a)?));
             }
 
             return Ok(None);

@@ -1,3 +1,5 @@
+#[cfg(all(test, feature = "rocm"))]
+mod cpu_moe_parity;
 pub(crate) mod deepseek2;
 pub(crate) mod deepseek3;
 pub(crate) mod gemma;
@@ -14,6 +16,10 @@ pub(crate) mod lfm2;
 pub(crate) mod llama;
 pub(crate) mod mistral;
 pub(crate) mod mixtral;
+#[cfg(test)]
+mod multi_token_parity;
+#[cfg(all(test, feature = "rocm"))]
+mod no_kv_offload_parity;
 pub(crate) mod phi2;
 pub(crate) mod phi3;
 pub(crate) mod phi3_5_moe;

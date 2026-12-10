@@ -363,6 +363,8 @@ pub(crate) enum CudaGraphDispatchReason {
     CaptureExhausted,
     Fallback,
     HipSoloGate,
+    HostMappedLayers,
+    MemoryPressure,
 }
 
 impl CudaGraphDispatchReason {
@@ -383,6 +385,8 @@ impl CudaGraphDispatchReason {
             Self::CaptureExhausted => "capture_exhausted",
             Self::Fallback => "fallback",
             Self::HipSoloGate => "hip_solo_gate",
+            Self::HostMappedLayers => "host_mapped_layers",
+            Self::MemoryPressure => "memory_pressure",
         }
     }
 }
@@ -3615,9 +3619,19 @@ where
     graph.upload()?;
     metadata_buffers.finish_capture(&metadata);
     let host_staging = CudaGraphHostStaging::new(graph.stream.clone())?;
-    tracing::debug!(
-        "Captured CUDA decode graph: batch bucket {batch} ({real_batch} live rows), {seq_len} query tokens"
-    );
+    // Graph memory attributes are a CUDA driver query.
+    #[cfg(feature = "cuda")]
+    {
+        use candle_core::cuda_backend::cudarc::driver::sys;
+        let graph_mem =
+            |attribute| cuda_graph_memory_attribute(&stream, attribute).unwrap_or(0) >> 20;
+        tracing::debug!(
+            reserved_mib =
+                graph_mem(sys::CUgraphMem_attribute::CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT),
+            used_mib = graph_mem(sys::CUgraphMem_attribute::CU_GRAPH_MEM_ATTR_USED_MEM_CURRENT),
+            "Captured CUDA decode graph: batch bucket {batch} ({real_batch} live rows), {seq_len} query tokens"
+        );
+    }
 
     // Pointer-correlation census (MISTRALRS_GRAPH_PTR_CENSUS only):
     // record the capture-time VAs of every graph-managed buffer AFTER
@@ -3911,7 +3925,7 @@ fn trim_cuda_graph_memory_bound(stream: &GraphStream) -> candle_core::Result<()>
         .map_err(|err| err.context("CUDA graph memory trim failed"))
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(feature = "cuda")]
 fn cuda_graph_memory_attribute(
     stream: &GraphStream,
     attribute: candle_core::cuda_backend::cudarc::driver::sys::CUgraphMem_attribute,
@@ -3952,9 +3966,66 @@ pub(crate) fn trim_cuda_graph_memory(stream: &GraphStream) -> candle_core::Resul
     trim_cuda_graph_memory_bound(stream)
 }
 
+static CUDA_GRAPH_CAPTURES: AtomicU64 = AtomicU64::new(0);
+// A graph captured on a unified-memory device keeps its memory; below this much free memory new shapes run eagerly
+const UNIFIED_CAPTURE_MIN_FREE_BYTES: usize = 2 << 30;
+static CAPTURE_SKIP_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a new graph may be captured without eating the memory the system needs on a unified device.
+pub(crate) fn cuda_graph_capture_headroom(device: &Device) -> candle_core::Result<bool> {
+    if !crate::utils::normal::is_integrated_gpu(device) {
+        return Ok(true);
+    }
+    let Some(snapshot) = crate::MemoryUsage.query_cuda_allocator(device)? else {
+        return Ok(true);
+    };
+    let ok = snapshot.available >= UNIFIED_CAPTURE_MIN_FREE_BYTES;
+    if !ok && !CAPTURE_SKIP_LOGGED.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            "Unified memory is low ({} MiB free); new CUDA graph shapes will run eagerly.",
+            snapshot.available >> 20
+        );
+    }
+    Ok(ok)
+}
+
+#[cfg(not(feature = "cuda"))]
+pub(crate) fn log_cuda_graph_memory(_device: &Device) -> candle_core::Result<()> {
+    Ok(())
+}
+
+/// Logs the memory the captured graphs hold and what is left for the runtime.
+#[cfg(feature = "cuda")]
+pub(crate) fn log_cuda_graph_memory(device: &Device) -> candle_core::Result<()> {
+    use candle_core::cuda_backend::cudarc::driver::sys;
+    let Device::Cuda(cuda) = device else {
+        return Ok(());
+    };
+    let reserved = cuda_graph_memory_attribute(
+        &cuda.cuda_stream(),
+        sys::CUgraphMem_attribute::CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT,
+    )?;
+    let free = crate::MemoryUsage
+        .query_cuda_allocator(device)?
+        .map_or(0, |snapshot| snapshot.available);
+    tracing::info!(
+        "CUDA graphs reserve {} MiB; {} MiB of device memory free after startup.",
+        reserved >> 20,
+        free >> 20
+    );
+    Ok(())
+}
+
+/// Graph captures started so far; timing that spans a change includes a one-off capture.
+pub(crate) fn cuda_graph_capture_count() -> u64 {
+    CUDA_GRAPH_CAPTURES.load(Ordering::Relaxed)
+}
+
 pub(crate) fn prepare_cuda_graph_memory_pool(
     stream: &GraphStream,
 ) -> candle_core::Result<CudaGraphMemoryPoolGuard> {
+    CUDA_GRAPH_CAPTURES.fetch_add(1, Ordering::Relaxed);
     if !stream.has_async_alloc() {
         return Ok(CudaGraphMemoryPoolGuard {
             stream: stream.clone(),
@@ -4788,6 +4859,22 @@ pub(crate) fn is_cuda_graph_device(device: &candle_core::Device) -> bool {
 #[cfg(all(feature = "rocm", not(feature = "cuda")))]
 pub(crate) fn is_cuda_graph_device(device: &candle_core::Device) -> bool {
     device.is_hip()
+}
+
+/// A decode graph captures the whole forward on the GPU stream. A layer the
+/// mapper puts on the host copies activations to the CPU mid-forward, which
+/// capture forbids, so models split across GPU and CPU decode eagerly. Routed experts kept in
+/// RAM (`--n-cpu-moe`) make the same hop inside every offloaded MoE block.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(crate) fn decode_graphs_fit_mapping(mapper: &dyn crate::device_map::DeviceMapper) -> bool {
+    let fits = mapper.get_unique_devices().iter().all(is_cuda_graph_device)
+        && !crate::moe::cpu_moe_placed();
+    if !fits && cuda_decode_graphs_enabled() {
+        mistralrs_quant::log::once_log_info(
+            "Decode graphs are off for this model: some layers or MoE experts run on the CPU.",
+        );
+    }
+    fits
 }
 
 fn copy_var_map(

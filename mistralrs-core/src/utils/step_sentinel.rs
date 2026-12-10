@@ -12,9 +12,11 @@ use std::sync::OnceLock;
 
 /// F32 decode chains this hot are already broken. ln(2e-7) as the argmax
 /// floor: a greedy winner that unlikely means the head stopped
-/// discriminating. 64.0 ceiling: healthy 35B greedy tops out ~33.5 (canary
-/// 2026-11-05); the blowup class lands in the hundreds.
-pub(crate) const MAX_GREEDY_LOGIT: f32 = 64.0;
+/// discriminating. 96.0 ceiling: healthy 35B greedy tops out ~33.5 (canary
+/// 2026-11-05), Qwen3-30B-A3B Q4_K_M with GPU experts reaches 67 on a healthy
+/// counting answer (2026-12-09, same tokens as the CPU); the blowup class lands
+/// in the hundreds.
+pub(crate) const MAX_GREEDY_LOGIT: f32 = 96.0;
 pub(crate) const MIN_GREEDY_LOGPROB: f32 = -16.0;
 /// D2H sync cost amortization: inspect GDN state every Nth flushed step.
 pub(crate) const STATE_CHECK_INTERVAL: u64 = 64;
@@ -140,6 +142,8 @@ mod tests {
         assert!(check_greedy_logit(MAX_GREEDY_LOGIT).is_ok());
         // 35B temp-0 canary: healthy saturated step measured at 33.5.
         assert!(check_greedy_logit(33.5).is_ok());
+        // Qwen3-30B-A3B, GPU experts, counting 1..300: healthy at 67.
+        assert!(check_greedy_logit(67.0).is_ok());
         let e = check_greedy_logit(1.0e6).unwrap_err();
         assert!(e.to_string().contains("greedy max_logit"));
         assert!(check_greedy_logit(f32::NAN).is_err());

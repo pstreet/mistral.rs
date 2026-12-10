@@ -406,9 +406,7 @@ impl Loader for RerankerLoader {
             yes_idx: gguf.head_spec.yes_idx,
         };
 
-        if mistralrs_quant::GgufArchive::drop_host_after_load_enabled() {
-            gguf.archive.release_host_shards();
-        }
+        gguf.archive.finish_load();
 
         let tokenizer = self.resolve_gguf_tokenizer(&gguf, paths)?;
         let tracked_modules = tracker.get().clone();

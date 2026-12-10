@@ -2182,6 +2182,13 @@ fn mistralrs_instance_info(loader: &dyn Loader) {
 
 /// Determines whether paged attention should be enabled based on device type and preferences.
 fn configure_paged_attn(device: &Device, paged_attn: Option<bool>) -> bool {
+    if mistralrs_core::no_kv_offload() {
+        if paged_attn == Some(true) {
+            warn!("--no-kv-offload keeps the KV cache in RAM: PagedAttention stays off.");
+        }
+        info!("--no-kv-offload: PagedAttention off, KV cache in RAM, attention on the CPU.");
+        return false;
+    }
     if mistralrs_core::distributed::use_nccl() {
         return paged_attn.unwrap_or(defaults::PAGED_ATTN_CUDA);
     }

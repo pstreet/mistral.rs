@@ -447,6 +447,17 @@ fn strftime_now(fmt: String) -> Result<String, minijinja::Error> {
     Ok(date_string)
 }
 
+/// Jinja's `default`: minijinja's own reads `default(none)` as no argument and gives `""`, which
+/// the Qwen4 template (`reasoning_effort | default(none)`) refuses as an effort.
+fn default(value: &Value, args: minijinja::value::Rest<Value>) -> Value {
+    let lax = args.get(1).is_some_and(Value::is_true);
+    if value.is_undefined() || (lax && !value.is_true()) {
+        args.first().cloned().unwrap_or_else(|| Value::from(""))
+    } else {
+        value.clone()
+    }
+}
+
 use crate::request::{resolve_reasoning_controls, ReasoningEffort};
 
 /// Check if a chat template uses Gemma 4 tool call tokens.
@@ -819,6 +830,8 @@ pub fn apply_chat_template_to(
     env.add_template("chat_template", &template)?;
     env.add_function("raise_exception", raise_exception);
     env.add_filter("tojson", tojson);
+    env.add_filter("default", default);
+    env.add_filter("d", default);
     env.add_function("strftime_now", strftime_now);
     let tmpl = env.get_template("chat_template")?;
 
@@ -1183,6 +1196,32 @@ mod tests {
         .unwrap();
 
         assert_eq!(rendered, "no-effort:no-strength:enabled");
+    }
+
+    #[test]
+    fn default_none_gives_none_as_in_jinja() {
+        // The prologue of the Qwen4 GGUF template, then the other forms of `default`.
+        let template = ChatTemplateValue(Either::Left(
+            "{%- set reasoning_effort = reasoning_effort | default(none) -%}{%- if reasoning_effort is not none and reasoning_effort not in ('high', 'off') -%}{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}{%- endif -%}{{ reasoning_effort is none }}:{{ missing | default }}:{{ missing | d('a') }}:{{ '' | default('b', true) }}:{{ '' | default('c') }}"
+                .to_string(),
+        ));
+        let render = |effort| {
+            apply_chat_template_to(
+                vec![user_text_message("hello")],
+                false,
+                Some(false),
+                effort,
+                &template,
+                None,
+                None,
+                None,
+                vec![],
+            )
+            .unwrap()
+        };
+
+        assert_eq!(render(None), "true::a:b:");
+        assert_eq!(render(Some(ReasoningEffort::Off)), "false::a:b:");
     }
 
     #[test]

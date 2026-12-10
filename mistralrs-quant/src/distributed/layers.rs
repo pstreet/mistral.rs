@@ -31,6 +31,15 @@ fn shard(dim: usize, rank: usize, world_size: usize) -> Shard {
     }
 }
 
+/// The bias of a layer after ISQ, added in `forward_raw`: it takes the activation dtype the
+/// quantized weight computes in, not its storage dtype (F32 for a GGUF QTensor), which broke
+/// biased projections (Qwen2.5 q/k/v) on BF16 activations.
+fn isq_bias(weight: &Arc<dyn QuantMethod>, bias: &Tensor) -> Result<Tensor> {
+    let (_, device) = weight.dtype_and_device();
+    let dtype = weight.quantized_act_type().unwrap_or(bias.dtype());
+    bias.to_device(&device)?.to_dtype(dtype)
+}
+
 fn load_weight_source_linear(vb: &ShardedVarBuilder) -> Result<Option<Arc<dyn QuantMethod>>> {
     load_weight_source_linear_shard(Shard::default(), vb)
 }
@@ -1163,13 +1172,7 @@ impl QuantMethod for RowParallelLayer {
             self.weight
                 .clone()
                 .apply_isq(dtype, device, n_quantized, imatrix_weight, guard)?;
-        let bias = match &self.bias {
-            Some(b) => {
-                let (dtype, device) = weight.dtype_and_device();
-                Some(b.to_device(&device)?.to_dtype(dtype)?)
-            }
-            None => None,
-        };
+        let bias = self.bias.as_ref().map(|b| isq_bias(&weight, b)).transpose()?;
         Ok(Arc::new(Self {
             weight,
             bias,
@@ -1810,13 +1813,7 @@ impl QuantMethod for ColumnParallelLayer {
             self.weight
                 .clone()
                 .apply_isq(dtype, device, n_quantized, imatrix_weight, guard)?;
-        let bias = match &self.bias {
-            Some(b) => {
-                let (dtype, device) = weight.dtype_and_device();
-                Some(b.to_device(&device)?.to_dtype(dtype)?)
-            }
-            None => None,
-        };
+        let bias = self.bias.as_ref().map(|b| isq_bias(&weight, b)).transpose()?;
         Ok(Arc::new(Self { weight, bias }))
     }
 
@@ -3091,6 +3088,50 @@ mod tests {
                 .to_vec2::<f32>()?,
             vec![vec![1., 2.]]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn isq_keeps_the_bias_in_the_activation_dtype() -> candle_core::Result<()> {
+        // A biased projection quantized in situ adds its bias to BF16 activations
+        // (Qwen2.5 q/k/v failed with "dtype mismatch in add" after ISQ).
+        let device = Device::Cpu;
+        let w = Tensor::randn(0f32, 1f32, (64, 256), &device)?.to_dtype(DType::BF16)?;
+        let bias = Tensor::randn(0f32, 1f32, (64,), &device)?.to_dtype(DType::BF16)?;
+        let weight = Arc::new(UnquantLinear::new(QuantMethodConfig::Unquantized(
+            candle_nn::Linear::new(w, None),
+        ))?) as Arc<dyn QuantMethod>;
+        let comm = Arc::new(Comm::from_device(Id::new(), &device, 0, 1)?);
+        let layers: [Arc<dyn QuantMethod>; 2] = [
+            Arc::new(ColumnParallelLayer {
+                weight: weight.clone(),
+                bias: Some(bias.clone()),
+            }),
+            Arc::new(RowParallelLayer {
+                weight,
+                bias: Some(bias),
+                all_reduce: distributed::SumAllReduce::new(&comm),
+            }),
+        ];
+        let x = Tensor::randn(0f32, 1f32, (2, 256), &device)?.to_dtype(DType::BF16)?;
+        for layer in layers {
+            let reference = layer.forward(&x)?.to_dtype(DType::F32)?;
+            let quantized = layer.apply_isq(
+                Some(IsqType::Q8_0),
+                device.clone(),
+                &AtomicUsize::new(0),
+                None,
+                QuantizeOntoGuard::new(),
+            )?;
+            let out = quantized.forward(&x)?;
+            assert_eq!(out.dtype(), DType::BF16);
+            let err = (out.to_dtype(DType::F32)? - &reference)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            let scale = reference.abs()?.max_all()?.to_scalar::<f32>()?;
+            assert!(err <= 0.05 * scale, "Q8_0 output off by {err} (scale {scale})");
+        }
         Ok(())
     }
 

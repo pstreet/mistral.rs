@@ -41,6 +41,21 @@ Keep these exports in one place (an env file sourced by both your shell
 and the service wrapper below) so interactive builds and the server
 never disagree about the toolchain.
 
+### CK flash attention on other gfx11 GPUs
+
+Prefill attention uses Composable Kernel (CK) flash attention when its
+instances are built for the target, and the eager `naive_sdpa` otherwise.
+gfx115x builds take CK from the ROCm install. Other gfx11 targets
+(gfx1100-gfx1103) need a `ck_tile` newer than ROCm 7.2.1 ships, staged by a
+script and passed at build time:
+
+```bash
+export MISTRALRS_CK_TILE_INCLUDE="$(scripts/fetch-ck-tile.sh)"
+```
+
+Without it these targets build and run on the eager path. CK covers BF16
+with head dims 128 and 256; other shapes stay eager.
+
 ## Build
 
 ```bash
@@ -151,6 +166,43 @@ For a complete documented example with all tuning knobs (managed weights,
 HIP solo gate, GGUF mmap tuning, etc.) see
 [scripts/mistralrs-server-wrapper.sh](../../../../../../scripts/mistralrs-server-wrapper.sh).
 
+## Split a model between VRAM and system RAM
+
+A model larger than the free VRAM, or one that shares the GPU with other
+work, can keep its first layers on the GPU and run the rest on the CPU.
+`-n` gives the number of repeating layers per GPU; the remaining layers load
+on the host:
+
+```bash
+# Qwen2.5-7B (28 layers): 14 on hip:0, 14 on the CPU
+mistralrs serve -p 1234 -n "0:14" -m ./Qwen2.5-7B-Instruct-GGUF -f qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf
+```
+
+From the SDK:
+
+```rust
+use mistralrs::{DeviceLayerMapMetadata, DeviceMapMetadata, DeviceMapSetting, GgufModelBuilder};
+
+let model = GgufModelBuilder::new(dir, vec![file])
+    .with_device_mapping(DeviceMapSetting::Map(DeviceMapMetadata::from_num_device_layers(
+        vec![DeviceLayerMapMetadata { ordinal: 0, layers: 14 }],
+    )))
+    .build()
+    .await?;
+```
+
+Without `-n`, automatic mapping fills the GPU first and spills the rest to
+the CPU when the weights and the KV cache for `--max-seq-len` do not fit.
+Under WSL2 the GPU also drives the Windows desktop, so it keeps at least
+1.5 GiB of VRAM free (512 MB elsewhere).
+
+Each layer keeps its KV cache on its own device, so the GPU only holds the
+cache of its layers. Unless `--pa-context-len` or `--pa-memory-mb` says
+otherwise, a split model's pool holds `--max-seq-len` tokens (the model's
+native context at most) instead of filling the VRAM left after loading. Decode graphs are off for split models (the log says
+so): a graph runs the whole forward on the GPU stream, and the CPU layers
+cannot be part of it. Decode speed is bound by the CPU half.
+
 ## ROCm runtime knobs
 
 These environment variables tune the ROCm path; the full definitions
@@ -167,6 +219,7 @@ live in the [environment variables reference](/reference/environment-variables/)
 | `MISTRALRS_DECODE_ARENA_OVERRIDE=<bytes>` | Raise the decode-graph capture arena if capture fails with an overflow; the log prints the size actually needed. |
 | `CANDLE_LT_COMPUTE=32` | Force F32 accumulation in F16 hipBLASLt GEMMs. The F16 heuristic failures that once required this on RDNA parts no longer occur on current ROCm stacks, and F32 is performance-neutral; keep only as a fallback for old stacks. |
 | `MISTRALRS_NO_FAST_MMQ=1` | Override the per-dtype MMQ dispatch: route every supported dtype's large-batch quantized GEMMs through dequantize + hipBLASLt. By default only Q6K batches above candle's dequant-GEMM row threshold (`CANDLE_DMM_F16_MIN`, default 256) take that path (MMQ Q6K plateaus far below the dequant GEMM at large batches); Q4K/Q5K/Q8_0 and small batches use the fused MMQ kernels. |
+| `MISTRALRS_CK_FLASH_ATTN=0` | Run prefill attention on the eager `naive_sdpa` path even when the CK flash attention instances are built (for A/B comparisons). |
 | `CANDLE_DMM_F16_MIN=<rows>` | Minimum `b*m` rows for the dequantize-to-F16 GEMM path (default 256). |
 
 ## Verify

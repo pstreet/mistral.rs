@@ -25,6 +25,7 @@ use crate::{
         NormalLoadingMetadata, NormalModel,
     },
     serde_default_fn,
+    speculative::PromptLookupConfig,
     utils::{progress::NiceProgressBar, unvarbuilder::UnVarBuilder},
 };
 
@@ -421,6 +422,7 @@ pub struct Model {
     max_seq_len: usize,
     mapper: Box<dyn DeviceMapper + Send + Sync>,
     cfg: ModelConfigMetadata,
+    prompt_lookup: Option<PromptLookupConfig>,
 }
 
 impl Model {
@@ -532,6 +534,7 @@ impl Model {
             sliding_window,
             device: normal_loading_metadata.real_device,
             cache: EitherCache::Normal(NormalCache::from_types(cache_types)),
+            prompt_lookup: None,
             max_seq_len: cfg.max_position_embeddings,
             cfg: ModelConfigMetadata {
                 max_seq_len: cfg.max_position_embeddings,
@@ -639,7 +642,7 @@ impl IsqModel for Model {
     }
 }
 
-impl crate::speculative::SpeculativeTargetMixin for Model {}
+crate::speculative::prompt_lookup::prompt_lookup_target!(Model, "Qwen2");
 
 impl NormalModel for Model {
     fn forward(

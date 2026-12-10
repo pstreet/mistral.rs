@@ -213,10 +213,15 @@ pub fn is_integrated_gpu(device: &Device) -> bool {
             }
         }
         #[cfg(all(feature = "rocm", not(feature = "cuda")))]
-        Device::Hip(_) => {
-            // Host-visible APU memory is the norm on RDNA iGPUs; treat every
-            // hip device as integrated (conservative for memory accounting).
-            true
+        Device::Hip(dev) => {
+            // APUs (Strix Halo) report integrated; a discrete card must be budgeted on
+            // its own VRAM, not on system RAM. An unanswered query keeps the APU path.
+            use candle_core::role::backend::cudarc::driver::sys::CUdevice_attribute;
+            dev.cuda_stream()
+                .context()
+                .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_INTEGRATED)
+                .map(|v| v != 0)
+                .unwrap_or(true)
         }
         _ => false,
     }

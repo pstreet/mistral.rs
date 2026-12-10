@@ -36,7 +36,8 @@ pub use multimodal_loaders::{
     Idefics2Loader, Idefics3Loader, LLaVALoader, LLaVANextLoader, Lfm2VlLoader, MiniCpmOLoader,
     Mistral3Loader, MultimodalLoaderType, MultimodalModel, MultimodalModelLoader,
     MuseGlimmerLoader, Phi3VLoader, Phi4MMLoader, Qwen2VLLoader, Qwen2_5VLLoader, Qwen3VLLoader,
-    Qwen3VLMoELoader, Qwen3_5Loader, Qwen3_5MoeLoader, VLlama4Loader, VLlamaLoader, VoxtralLoader,
+    Qwen3VLMoELoader, Qwen3_5Loader, Qwen3_5MoeLoader, Qwen4ExpLoader, VLlama4Loader, VLlamaLoader,
+    VoxtralLoader,
 };
 
 pub use embedding_loaders::{
@@ -769,7 +770,31 @@ pub trait DeviceMappedModelLoader {
         Ok(self.non_mapped_sub_models())
     }
     fn num_layers(&self, config: &str) -> Result<usize>;
+
+    /// Device bytes a layer holds outside its weight bindings, as `(layer, bytes)`.
+    fn unbound_layer_bytes(&self, _config: &str) -> Result<Vec<(usize, usize)>> {
+        Ok(Vec::new())
+    }
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>>;
+
+    /// Bytes of `non_mapped_size_in_bytes` that `--cpu-embeddings` keeps in RAM: the token
+    /// embedding table when it is not also the head. 0 turns the automatic offload off.
+    fn host_embedding_size_in_bytes(&self, _config: &str, _dtype: DType) -> Result<usize> {
+        Ok(0)
+    }
+
+    /// Bytes of each entry of `layer_sizes_in_bytes` held by routed MoE experts, the part
+    /// `--n-cpu-moe` keeps in RAM (0 for dense layers). Empty when the loader cannot tell: the
+    /// automatic mapper then never offloads experts.
+    // shortcut: told by GGUF, Qwen3-MoE and Mixtral only; add the other MoE loaders when their
+    // automatic placement matters.
+    fn routed_expert_sizes_in_bytes(
+        &self,
+        _config: &str,
+        _layer_sizes_in_bytes: &[usize],
+    ) -> Result<Vec<usize>> {
+        Ok(Vec::new())
+    }
 
     fn checkpoint_layer_index(&self, _config: &str, tensor_name: &str) -> Option<usize> {
         checkpoint_inventory::standard_layer_index(tensor_name)

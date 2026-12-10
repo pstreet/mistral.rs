@@ -133,6 +133,7 @@ pub struct NormalPipeline {
     cuda_decode_graph: StdMutex<CudaDecodeGraphState>,
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     cuda_sparse_rejection: StdMutex<Option<crate::speculative::SparseRejectionWorkspace>>,
+    speculative_autotuner: std::sync::Mutex<crate::speculative::autotuner::SpeculativeAutotuner>,
     generation_defaults: Option<crate::ModelGenerationDefaults>,
     mapper: Box<dyn DeviceMapper + Send + Sync>,
     tracked_modules: Vec<mistralrs_quant::TrackedModule>,
@@ -195,6 +196,7 @@ pub(crate) fn build_normal_pipeline(
         dynamic_lora,
         mtp_attach_reservation_bytes,
     } = args;
+    let mut model = model;
 
     let model_metadata: Arc<dyn ModelConfigLike + Send + Sync> = Arc::new(
         crate::paged_attention::DeviceGatedConfig::new(model.model_config(), device.is_cuda()),
@@ -287,6 +289,12 @@ pub(crate) fn build_normal_pipeline(
             (None, None, model_metadata)
         };
 
+    crate::speculative::prompt_lookup::attach_from_env(
+        &mut *model,
+        cache_engine.is_some(),
+        &model_id,
+    );
+
     let max_seq_len = model.max_seq_len();
     if cache_config.is_some() {
         tracing::info!(
@@ -336,6 +344,7 @@ pub(crate) fn build_normal_pipeline(
         cuda_decode_graph: StdMutex::new(CudaDecodeGraphState::default()),
         #[cfg(any(feature = "cuda", feature = "rocm"))]
         cuda_sparse_rejection: StdMutex::new(None),
+        speculative_autotuner: std::sync::Mutex::new(Default::default()),
         generation_defaults,
         mapper,
         tracked_modules,
@@ -1792,6 +1801,16 @@ impl crate::speculative::driver::SpeculativePipelineExt for NormalPipeline {
         self.model.speculative_plan(batch_size)
     }
 
+    fn speculative_depth_candidates(&self) -> Vec<usize> {
+        self.model.speculative_depth_candidates()
+    }
+
+    fn speculative_autotuner(
+        &self,
+    ) -> &std::sync::Mutex<crate::speculative::autotuner::SpeculativeAutotuner> {
+        &self.speculative_autotuner
+    }
+
     fn speculative_observe(&self, observation: crate::speculative::SpeculativeBatchObservation) {
         self.model.speculative_observe(observation);
     }
@@ -1876,6 +1895,14 @@ impl NormalPipeline {
                 CudaGraphComponent::Target,
                 CudaGraphDispatchMode::Skipped,
                 CudaGraphDispatchReason::Disabled,
+            );
+            return Ok(None);
+        }
+        if !crate::pipeline::cuda_graph::decode_graphs_fit_mapping(&*self.mapper) {
+            record_cuda_graph_dispatch(
+                CudaGraphComponent::Target,
+                CudaGraphDispatchMode::Skipped,
+                CudaGraphDispatchReason::HostMappedLayers,
             );
             return Ok(None);
         }
@@ -2020,6 +2047,7 @@ impl NormalPipeline {
             cache_config.block_size,
             recurrent_batch_kind,
         )?;
+        crate::host_embedding::stage(&step.input_ids)?;
         if let Some(replay) = state.replay(&key, &step, CudaDecodeGraphReplayInput::Host)? {
             if let Some(spec_state) = replay.spec_state.as_deref() {
                 if let Err(err) = self.model.install_speculative_graph_state(spec_state) {
@@ -2035,6 +2063,14 @@ impl NormalPipeline {
                 CudaGraphComponent::Target,
                 CudaGraphDispatchMode::Eager,
                 CudaGraphDispatchReason::CaptureExhausted,
+            );
+            return Ok(None);
+        }
+        if !crate::pipeline::cuda_graph::cuda_graph_capture_headroom(step.input_ids.device())? {
+            record_cuda_graph_dispatch(
+                CudaGraphComponent::Target,
+                CudaGraphDispatchMode::Eager,
+                CudaGraphDispatchReason::MemoryPressure,
             );
             return Ok(None);
         }
@@ -2112,6 +2148,7 @@ impl NormalPipeline {
         let device = self.device();
         if !cuda_decode_graphs_enabled()
             || !crate::pipeline::cuda_graph::is_cuda_graph_device(&device)
+            || !crate::pipeline::cuda_graph::decode_graphs_fit_mapping(&*self.mapper)
             || !hip_decode_graph_capture_permitted(&device)
             || !self.model.supports_cuda_decode_graphs()
             || !cuda_decode_graph_supported_for_model(self.metadata.model_metadata.as_deref())
@@ -2346,9 +2383,13 @@ impl NormalPipeline {
             ));
         }
 
-        let recurrent_snapshots = self
-            .snapshot_hybrid_recurrent_checkpoints(recurrent_batch_kind)
-            .map_err(CudaDecodeGraphCaptureError::untouched)?;
+        // Precapture runs before any sequence owns a slot, so there is no live state to restore
+        let recurrent_snapshots = if rollback_live_state {
+            self.snapshot_hybrid_recurrent_checkpoints(recurrent_batch_kind)
+                .map_err(CudaDecodeGraphCaptureError::untouched)?
+        } else {
+            None
+        };
         let live_state_indices = self.snapshot_hybrid_state_indices();
         let nonmutating_transition_capture = recurrent_batch_kind
             == RecurrentBatchKind::SpeculativeDecode
@@ -2404,6 +2445,8 @@ impl NormalPipeline {
                 warm_spec_state = None;
             }
 
+            // The captured forward reads host embeddings from their staged buffers.
+            crate::host_embedding::stage(&step.input_ids)?;
             // CUDA stream capture records recurrent writes without executing them.
             let entry = capture_cuda_decode_graph(
                 CudaDecodeGraphCaptureCtx {
@@ -2554,7 +2597,8 @@ impl NormalPipeline {
             return Ok(None);
         }
         let transitions_supported = batch_kind == RecurrentBatchKind::SpeculativeDecode
-            && self.model.supports_recurrent_speculative_transitions();
+            && self.model.supports_recurrent_speculative_transitions()
+            && !self.model.speculative_verify_mutates_recurrent_state();
         let hybrid_cache = self.model.cache().hybrid();
         if transitions_supported && hybrid_cache.uses_recurrent_transition_log() {
             return Ok(None);
@@ -2891,14 +2935,13 @@ impl Pipeline for NormalPipeline {
         if self.dynamic_lora.is_some() {
             candle_core::bail!("dynamic LoRA does not support speculative decoding");
         }
-        if matches!(config, crate::speculative::SpeculativeConfig::Mtp(_))
-            && self.get_metadata().cache_engine.is_none()
-        {
+        let speculative = !matches!(config, crate::speculative::SpeculativeConfig::Off);
+        if speculative && self.get_metadata().cache_engine.is_none() {
             candle_core::bail!(
-                "MTP speculative decoding currently requires PagedAttention for this pipeline."
+                "Speculative decoding currently requires PagedAttention for this pipeline."
             );
         }
-        if matches!(config, crate::speculative::SpeculativeConfig::Mtp(_)) {
+        if speculative {
             self.cleanup_cuda_graphs();
             self.model.disable_recurrent_decode_deferred_storage()?;
         }

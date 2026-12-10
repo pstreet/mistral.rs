@@ -544,6 +544,13 @@ impl DeviceMappedModelLoader for AutoNormalLoader {
             _matformer_config,
         )
     }
+    fn routed_expert_sizes_in_bytes(
+        &self,
+        config: &str,
+        layer_sizes_in_bytes: &[usize],
+    ) -> Result<Vec<usize>> {
+        Self::get_loader(config)?.routed_expert_sizes_in_bytes(config, layer_sizes_in_bytes)
+    }
     fn num_layers(&self, config: &str) -> Result<usize> {
         Self::get_loader(config)?.num_layers(config)
     }
@@ -1417,6 +1424,28 @@ impl DeviceMappedModelLoader for MixtralLoader {
             per_layer_elems * dtype.size_in_bytes();
             cfg.num_hidden_layers
         ])
+    }
+
+    fn routed_expert_sizes_in_bytes(
+        &self,
+        config: &str,
+        layer_sizes_in_bytes: &[usize],
+    ) -> Result<Vec<usize>> {
+        let cfg: crate::models::mixtral::Config = serde_json::from_str(config)?;
+        // The experts' share of each unpacked layer, applied to its packed size.
+        let unpacked = self.layer_sizes_in_bytes(config, DType::F32, 1, None)?;
+        let experts = 3
+            * cfg.hidden_size
+            * cfg.intermediate_size
+            * cfg.num_local_experts
+            * DType::F32.size_in_bytes();
+        Ok(layer_sizes_in_bytes
+            .iter()
+            .zip(unpacked)
+            .map(|(&size, unpacked)| {
+                (size as u128 * experts as u128 / unpacked.max(1) as u128) as usize
+            })
+            .collect())
     }
 
     fn num_layers(&self, config: &str) -> Result<usize> {
@@ -4994,6 +5023,36 @@ impl DeviceMappedModelLoader for Qwen3MoELoader {
         }
 
         Ok(layer_sizes_in_bytes)
+    }
+
+    fn routed_expert_sizes_in_bytes(
+        &self,
+        config: &str,
+        layer_sizes_in_bytes: &[usize],
+    ) -> Result<Vec<usize>> {
+        let cfg: models::qwen3_moe::Config = serde_json::from_str(config)?;
+        // The experts' share of each unpacked layer, applied to its packed size.
+        let unpacked = self.layer_sizes_in_bytes(config, DType::F32, 1, None)?;
+        let experts = 3
+            * cfg.hidden_size
+            * cfg.moe_intermediate_size
+            * cfg.num_experts
+            * DType::F32.size_in_bytes();
+        Ok(layer_sizes_in_bytes
+            .iter()
+            .zip(unpacked)
+            .enumerate()
+            .map(|(layer_idx, (&size, unpacked))| {
+                let moe = !cfg.mlp_only_layers.contains(&layer_idx)
+                    && cfg.num_experts > 0
+                    && (layer_idx + 1) % cfg.decoder_sparse_step == 0;
+                if moe {
+                    (size as u128 * experts as u128 / unpacked.max(1) as u128) as usize
+                } else {
+                    0
+                }
+            })
+            .collect())
     }
 
     fn num_layers(&self, config: &str) -> Result<usize> {

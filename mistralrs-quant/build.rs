@@ -212,6 +212,10 @@ fn build_rocm() -> Result<(), String> {
                 cmd.arg(format!("-DCANDLE_ROCM_HOST_CC={cc}"));
             }
         }
+        // RDNA3 discrete GPUs (gfx110x) get the small-K Q4_K matvec geometry.
+        if src.contains("mmvq_gguf/") && arch.starts_with("gfx110") {
+            cmd.arg("-DMMVQ_RDNA3");
+        }
         cmd.arg("-c")
             .arg("-o")
             .arg(&obj)
