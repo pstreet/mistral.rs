@@ -534,6 +534,18 @@ mod tests {
         Ok(())
     }
 
+    // Head dim 256: Qwen3.5 and Qwen4 full-attention layers (16 q / 2 kv heads).
+    #[test]
+    fn ck_flash_attn_matches_reference_d256() -> candle_core::Result<()> {
+        let dev = Device::new_hip(0)?;
+        let scale = 1.0f64 / (256f64.sqrt());
+        for len in [4, 53, 512] {
+            check_gqa_case(&dev, len, len, (16, 2), 256, scale, 1.0, 1, None)?;
+        }
+        check_gqa_case(&dev, 7, 60, (16, 2), 256, scale, 1.0, 2, None)?;
+        Ok(())
+    }
+
     // Qwen2.5 shapes: 3B has 16 q / 2 kv heads, 7B 28 / 4, both head dim 128.
     #[test]
     fn ck_flash_attn_matches_reference_gqa() -> candle_core::Result<()> {

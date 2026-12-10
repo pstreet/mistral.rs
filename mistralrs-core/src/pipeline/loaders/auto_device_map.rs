@@ -297,6 +297,9 @@ pub fn get_device_layers(
     let mut remaining = device_weight_bytes;
     // Per-layer KV bytes the mapped stack must reserve (paged pools: one
     // layer's share of the block budget; dense fallback: full layer cache).
+    let unified_device = devices
+        .first()
+        .filter(|dev| crate::utils::normal::is_integrated_gpu(dev));
     let kv_bytes_per_layer = match paged_attn_config {
         Some(cfg) => {
             // The mapping estimate is bounded independently from the post-load memory mode.
@@ -344,8 +347,14 @@ pub fn get_device_layers(
                         act_overhead.max(runtime_reserve_bytes),
                         base_device_memory_reservation_bytes,
                     ]);
+                    // On unified memory the KV cache is capped to the context instead of a share of memory
+                    let fraction = if unified_device.is_some() {
+                        1.0
+                    } else {
+                        f64::from(f)
+                    };
                     let budget_mb =
-                        ((cap as f64 * f as f64) as usize).saturating_sub(occupied) / (1024 * 1024);
+                        ((cap as f64 * fraction) as usize).saturating_sub(occupied) / (1024 * 1024);
                     // The real load caps Utilization pools at the model's
                     // native context; the mapping estimate must cap the same
                     // way or it reserves a pool the load never allocates and
@@ -422,6 +431,8 @@ pub fn get_device_layers(
                 * (model_cfg.k_head_dim() * k_bits + model_cfg.v_head_dim() * v_bits)
                 / 8
         }
+        // --no-kv-offload: the cache is in RAM, not on any mapped device.
+        None if crate::kv_cache::no_kv_offload() => 0,
         None => {
             let key_shape = [
                 max_batch_size,
@@ -631,6 +642,11 @@ pub fn get_device_layers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::paged_attention::{KvCacheLayout, ModelConfigMetadata, PagedCacheType};
+    use crate::vision_models::qwen4_exp::{
+        config::{LayerType, QsaConfig},
+        Qwen4ExpPagedConfig,
+    };
 
     #[test]
     fn text_params_promote_to_multimodal_defaults_after_detection() {

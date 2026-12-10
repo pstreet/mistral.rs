@@ -165,6 +165,7 @@ pub mod model_metadata;
 mod models;
 mod paged_attention;
 pub use host_embedding::set_cpu_embeddings;
+pub use kv_cache::{no_kv_offload, set_no_kv_offload};
 pub use moe::{cpu_moe_layers, set_cpu_moe_layers, set_expert_hot_cache_bytes, CPU_MOE_ALL_LAYERS};
 mod perf_flags;
 mod pipeline;

@@ -266,6 +266,17 @@ impl Sdpa {
         flash_params: Option<&FlashParams>,
         sdpa_params: &SdpaParams,
     ) -> Result<Tensor> {
+        // --no-kv-offload: the cache is in RAM, so attend there and send back only the output.
+        if k.device().is_cpu() && !q.device().is_cpu() {
+            let mask = match mask {
+                AttentionMask::Custom(t) => AttentionMask::Custom(t.to_device(&Device::Cpu)?),
+                other => other.clone(),
+            };
+            let q_cpu = q.to_device(&Device::Cpu)?;
+            return self
+                .run_attention(&q_cpu, k, v, &mask, flash_params, sdpa_params)?
+                .to_device(q.device());
+        }
         if flash_params.is_some_and(|params| params.packed)
             && (!matches!(mask, AttentionMask::CausalFlash)
                 || !flash_params.is_some_and(|params| params.causal)

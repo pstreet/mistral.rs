@@ -31,7 +31,7 @@ pub use cache_engine::{CacheConfig, CacheEngine, PagedCacheType};
 use candle_core::{DType, Device};
 pub use config::{
     DeviceGatedConfig, HybridPagedKvCacheConfig, KvCacheLayout, KvCacheTopology,
-    KvQuantGatedConfig, ModelConfigLike, ModelConfigMetadata,
+    KvQuantGatedConfig, ModelConfigLike, ModelConfigMetadata, PrefixPrefillAttentionFeatures,
 };
 pub use kv_cache_manager::KVCacheManager;
 pub use layers::PagedAttention;
@@ -61,7 +61,8 @@ fn gpu_min_reserve_bytes() -> usize {
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 pub(crate) fn device_memory_cap(available_bytes: usize, device: &Device) -> usize {
-    if device.is_cpu() {
+    // Unified memory already left its system margin in `MemoryUsage`
+    if device.is_cpu() || crate::utils::normal::is_integrated_gpu(device) {
         available_bytes
     } else {
         let fractional_reserve = (available_bytes as f64 * GPU_RESERVE_FRACTION) as usize;
@@ -760,6 +761,7 @@ pub fn calculate_cache_config(
     max_num_tokens: Option<usize>,
     fit_ctx: bool,
 ) -> anyhow::Result<CacheConfig> {
+    let fills_memory = matches!(mem_gpu, MemoryGpuConfig::Utilization(_));
     let block_size = block_size.unwrap_or(DEFAULT_PAGED_ATTENTION_BLOCK_SIZE);
     if !SUPPORTED_BLOCK_SIZE.contains(&block_size) {
         anyhow::bail!("Block size must be in {SUPPORTED_BLOCK_SIZE:?}, got {block_size}");
@@ -890,6 +892,9 @@ pub fn calculate_cache_config(
                     let used = (memory.total() - memory.available()) as f32 / SIZE_IN_MB as f32;
                     utilization_kv_budget_mb(total as f64, f, used as f64, future_reserved_mb)
                 }
+            }
+            MemoryGpuConfig::ContextSize(0) => {
+                anyhow::bail!("PagedAttention context length must be greater than zero.");
             }
             MemoryGpuConfig::ContextSize(toks) => {
                 // ContextSize is demand-driven (bytes needed for N tokens), not a memory budget, so model weight does not apply here.

@@ -133,6 +133,7 @@ pub struct NormalPipeline {
     cuda_decode_graph: StdMutex<CudaDecodeGraphState>,
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     cuda_sparse_rejection: StdMutex<Option<crate::speculative::SparseRejectionWorkspace>>,
+    speculative_autotuner: std::sync::Mutex<crate::speculative::autotuner::SpeculativeAutotuner>,
     generation_defaults: Option<crate::ModelGenerationDefaults>,
     mapper: Box<dyn DeviceMapper + Send + Sync>,
     tracked_modules: Vec<mistralrs_quant::TrackedModule>,
@@ -343,6 +344,7 @@ pub(crate) fn build_normal_pipeline(
         cuda_decode_graph: StdMutex::new(CudaDecodeGraphState::default()),
         #[cfg(any(feature = "cuda", feature = "rocm"))]
         cuda_sparse_rejection: StdMutex::new(None),
+        speculative_autotuner: std::sync::Mutex::new(Default::default()),
         generation_defaults,
         mapper,
         tracked_modules,
@@ -1799,6 +1801,16 @@ impl crate::speculative::driver::SpeculativePipelineExt for NormalPipeline {
         self.model.speculative_plan(batch_size)
     }
 
+    fn speculative_depth_candidates(&self) -> Vec<usize> {
+        self.model.speculative_depth_candidates()
+    }
+
+    fn speculative_autotuner(
+        &self,
+    ) -> &std::sync::Mutex<crate::speculative::autotuner::SpeculativeAutotuner> {
+        &self.speculative_autotuner
+    }
+
     fn speculative_observe(&self, observation: crate::speculative::SpeculativeBatchObservation) {
         self.model.speculative_observe(observation);
     }
@@ -2051,6 +2063,14 @@ impl NormalPipeline {
                 CudaGraphComponent::Target,
                 CudaGraphDispatchMode::Eager,
                 CudaGraphDispatchReason::CaptureExhausted,
+            );
+            return Ok(None);
+        }
+        if !crate::pipeline::cuda_graph::cuda_graph_capture_headroom(step.input_ids.device())? {
+            record_cuda_graph_dispatch(
+                CudaGraphComponent::Target,
+                CudaGraphDispatchMode::Eager,
+                CudaGraphDispatchReason::MemoryPressure,
             );
             return Ok(None);
         }
@@ -2363,9 +2383,13 @@ impl NormalPipeline {
             ));
         }
 
-        let recurrent_snapshots = self
-            .snapshot_hybrid_recurrent_checkpoints(recurrent_batch_kind)
-            .map_err(CudaDecodeGraphCaptureError::untouched)?;
+        // Precapture runs before any sequence owns a slot, so there is no live state to restore
+        let recurrent_snapshots = if rollback_live_state {
+            self.snapshot_hybrid_recurrent_checkpoints(recurrent_batch_kind)
+                .map_err(CudaDecodeGraphCaptureError::untouched)?
+        } else {
+            None
+        };
         let live_state_indices = self.snapshot_hybrid_state_indices();
         let nonmutating_transition_capture = recurrent_batch_kind
             == RecurrentBatchKind::SpeculativeDecode
@@ -2573,7 +2597,8 @@ impl NormalPipeline {
             return Ok(None);
         }
         let transitions_supported = batch_kind == RecurrentBatchKind::SpeculativeDecode
-            && self.model.supports_recurrent_speculative_transitions();
+            && self.model.supports_recurrent_speculative_transitions()
+            && !self.model.speculative_verify_mutates_recurrent_state();
         let hybrid_cache = self.model.cache().hybrid();
         if transitions_supported && hybrid_cache.uses_recurrent_transition_log() {
             return Ok(None);

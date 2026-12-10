@@ -1090,6 +1090,9 @@ pub(crate) async fn apply_quant_resolution(
     if let Some(mb) = device.moe_hot_cache_mb {
         mistralrs_core::set_expert_hot_cache_bytes(mb << 20);
     }
+    if device.no_kv_offload {
+        mistralrs_core::set_no_kv_offload(true);
+    }
     if let Some(format) = model_format_mut(model_type) {
         format.normalize()?;
     }
