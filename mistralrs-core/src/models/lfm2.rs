@@ -303,7 +303,7 @@ impl MoeMlp {
                 cfg.num_hidden_layers,
                 &layer_device,
             ),
-            expert_hot_slots: None,
+            expert_hot_bytes: None,
             num_experts_per_tok: cfg.num_experts_per_tok,
             hidden_size: cfg.hidden_size,
             moe_intermediate_size: cfg.moe_intermediate_size,

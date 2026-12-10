@@ -1,5 +1,9 @@
 #[cfg(all(test, feature = "rocm"))]
 mod cpu_moe_parity;
+/// Held by the parity tests that switch a process-wide placement (`--n-cpu-moe`,
+/// `--no-kv-offload`) around their model loads, so no other one loads a model meanwhile.
+#[cfg(all(test, feature = "rocm"))]
+static PLACEMENT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub(crate) mod deepseek2;
 pub(crate) mod deepseek3;
 pub(crate) mod gemma;

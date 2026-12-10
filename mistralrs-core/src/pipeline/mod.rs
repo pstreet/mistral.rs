@@ -6,6 +6,8 @@ pub(crate) mod cuda_graph;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) mod graph_role;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(crate) mod graph_segments;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 #[doc(hidden)]
 pub use cuda_graph::CudaDecodeGraphLaunch;
 mod diffusion;

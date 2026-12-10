@@ -21,6 +21,7 @@ use crate::pipeline::graph_role::{
     graph_launch, graph_memcpy_htod_async, graph_stage_ptr, graph_upload, GraphEvent,
     GraphPinnedHost, GraphStream,
 };
+use crate::pipeline::graph_segments::{GraphSegment, SegmentCapture};
 #[cfg(feature = "rocm")]
 use candle_core::role::backend::cudarc::driver::CudaSlice as ArenaSlice;
 use candle_core::{DType, Device, DeviceLocation, Storage, Tensor, Var};
@@ -2504,6 +2505,8 @@ pub(crate) struct CudaDecodeGraphEntry {
     // capture-time VAs of entry-held buffers, consumed by the
     // pre-first-launch sweep. None after the sweep runs.
     ptr_census: Option<Vec<GraphPtrRecord>>,
+    // The graphs before each host boundary of a split forward; `graph` runs after the last one.
+    segments: Vec<GraphSegment>,
     // Must stay last so graph-backed tensors enqueue their frees before the graph exec is destroyed.
     graph: CudaGraphHandle,
 }
@@ -2592,6 +2595,14 @@ pub(crate) enum CudaDecodeGraphReplayInput<'a> {
 }
 
 impl CudaDecodeGraphEntry {
+    /// One decode step: every segment with its host boundary, then the last graph.
+    fn launch_graphs(&self) -> candle_core::Result<()> {
+        for segment in &self.segments {
+            segment.launch()?;
+        }
+        self.graph.launch()
+    }
+
     pub(crate) fn with_spec_state(
         mut self,
         spec_state: Option<Box<dyn SpeculativeGraphState>>,
@@ -2648,6 +2659,7 @@ impl CudaDecodeGraphEntry {
             spec_state,
             spec_state_usage: _,
             ptr_census: _,
+            segments,
             graph,
         } = self;
         let stream = graph.stream.clone();
@@ -2683,6 +2695,7 @@ impl CudaDecodeGraphEntry {
             &mut release_result,
         );
         drop_cuda_graph_entry_resource(input_ids, &stream, "input ids", &mut release_result);
+        drop_cuda_graph_entry_resource(segments, &stream, "graph segments", &mut release_result);
         let storage_result = stream
             .synchronize()
             .map_err(candle_core::Error::wrap)
@@ -3067,7 +3080,7 @@ impl CudaDecodeGraphState {
         // scheduling. Narrowed to just the graph execution window.
         let _workspace_guard =
             mistralrs_paged_attn::lock_paged_attn_v2_workspace(&step.input_ids.device());
-        if let Err(err) = entry.graph.launch().map_err(|err| {
+        if let Err(err) = entry.launch_graphs().map_err(|err| {
             err.context(format!(
                 "CUDA graph replay launch failed for generation {}, replay epoch {}, {} live rows, key {:?}",
                 entry.generation, entry.replay_epoch, step.real_batch, entry.key
@@ -3477,6 +3490,16 @@ where
         restore_event_tracking_after_capture(&stream, restore_event_tracking);
         return Err(err.context("FA3 decode preparation capture failed"));
     }
+    // Host hops of the forward (MoE experts in RAM) split the capture into segments.
+    #[cfg(all(feature = "rocm", not(feature = "cuda")))]
+    let segment_capture = SegmentCapture::begin(
+        &stream,
+        arena_keepalive
+            .clone()
+            .expect("rocm captures carve from an arena"),
+    );
+    #[cfg(not(all(feature = "rocm", not(feature = "cuda"))))]
+    let segment_capture = SegmentCapture::none();
 
     let mut logits = None;
     // An attempt that overflows aborts at the first failed allocation, so
@@ -3552,8 +3575,12 @@ where
             #[cfg(feature = "rocm")]
             if use_hip_arena {
                 arena_keepalive = None;
+                #[cfg(not(feature = "cuda"))]
+                segment_capture.clear();
                 let arena = begin_hip_arena_capture(&stream, &graph_input_ids.device(), new_bytes)
                     .map_err(|err| err.context("CUDA graph capture arena regrow failed"))?;
+                #[cfg(not(feature = "cuda"))]
+                segment_capture.restart(arena.clone());
                 arena_keepalive = Some(arena);
             }
             current_arena_bytes = new_bytes;
@@ -3617,6 +3644,13 @@ where
     }
 
     graph.upload()?;
+    let segments = segment_capture.finish();
+    if !segments.is_empty() {
+        tracing::debug!(
+            "Captured decode graph split in {} segments at host boundaries",
+            segments.len() + 1
+        );
+    }
     metadata_buffers.finish_capture(&metadata);
     let host_staging = CudaGraphHostStaging::new(graph.stream.clone())?;
     // Graph memory attributes are a CUDA driver query.
@@ -3746,6 +3780,7 @@ where
         spec_state: None,
         spec_state_usage: CudaGraphSpecStateUsage::default(),
         ptr_census,
+        segments,
         graph,
     })
 }
@@ -4864,11 +4899,13 @@ pub(crate) fn is_cuda_graph_device(device: &candle_core::Device) -> bool {
 /// A decode graph captures the whole forward on the GPU stream. A layer the
 /// mapper puts on the host copies activations to the CPU mid-forward, which
 /// capture forbids, so models split across GPU and CPU decode eagerly. Routed experts kept in
-/// RAM (`--n-cpu-moe`) make the same hop inside every offloaded MoE block.
+/// RAM (`--n-cpu-moe`) make the same hop inside every offloaded MoE block; ROCm builds split the
+/// capture there ([`crate::pipeline::graph_segments`]), the others decode eagerly.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) fn decode_graphs_fit_mapping(mapper: &dyn crate::device_map::DeviceMapper) -> bool {
+    let segmented = cfg!(all(feature = "rocm", not(feature = "cuda")));
     let fits = mapper.get_unique_devices().iter().all(is_cuda_graph_device)
-        && !crate::moe::cpu_moe_placed();
+        && (segmented || !crate::moe::cpu_moe_placed());
     if !fits && cuda_decode_graphs_enabled() {
         mistralrs_quant::log::once_log_info(
             "Decode graphs are off for this model: some layers or MoE experts run on the CPU.",
@@ -6185,6 +6222,98 @@ mod tests {
             .graph_stream()
             .synchronize()?;
         assert_eq!(lookahead.logits.to_vec2::<f32>()?, vec![vec![7.0]]);
+        Ok(())
+    }
+
+    /// A CPU hop between two GPU segments, as routed MoE experts kept in RAM make: `x^2 + 10`.
+    #[cfg(all(feature = "rocm", not(feature = "cuda")))]
+    struct SquareOnHost;
+
+    #[cfg(all(feature = "rocm", not(feature = "cuda")))]
+    impl crate::pipeline::graph_segments::HostBoundary for SquareOnHost {
+        fn run(&self, inputs: &[Tensor]) -> candle_core::Result<Tensor> {
+            let x = inputs[0].to_device(&Device::Cpu)?;
+            (x.sqr()? + 10.0)?.to_device(inputs[0].device())
+        }
+    }
+
+    #[cfg(all(feature = "rocm", not(feature = "cuda")))]
+    fn host_hop(x: &Tensor) -> candle_core::Result<Tensor> {
+        use crate::pipeline::graph_segments::{split_capture, HostBoundary};
+        let boundary = Arc::new(SquareOnHost);
+        match split_capture(boundary.clone(), &[x], x.shape(), x.dtype())? {
+            Some(y) => Ok(y),
+            None => boundary.run(std::slice::from_ref(x)),
+        }
+    }
+
+    #[cfg(all(feature = "rocm", not(feature = "cuda")))]
+    #[test]
+    fn segmented_decode_graph_runs_its_host_boundaries_between_graphs() -> anyhow::Result<()> {
+        let device = Device::new_hip(0)?;
+        let metadata = Arc::new(DecodePagedRows {
+            slot_mappings: vec![vec![0]],
+            block_tables: BlockTableSnapshot::from_owned_sequence_tables(vec![vec![0]], 1),
+            context_lens: vec![1],
+            full_context_lens: vec![1],
+            query_len: 1,
+            block_size: 32,
+            use_standard_metadata: false,
+            max_paged_context_len: 32,
+            sliding_window: None,
+            decode_window: 1,
+            devices: vec![device.clone()],
+            num_kv_heads: 1,
+        })
+        .build_materialized()?;
+        // Three GPU segments around two host hops.
+        let forward = |input_ids: &Tensor| -> candle_core::Result<Tensor> {
+            let x = ((input_ids.to_dtype(DType::F32)? * 2.0)? + 1.0)?;
+            let x = (host_hop(&x)? * 0.5)?;
+            host_hop(&x)? - 3.0
+        };
+        let tokens = |token: u32| Tensor::from_vec(vec![token], (1, 1), &device);
+        let initial_ids = tokens(1)?;
+        let key = CudaDecodeGraphKey::new(&initial_ids, &metadata, 32, RecurrentBatchKind::Decode)?;
+        let warmup_logits = forward(&initial_ids)?;
+        let mut state = CudaDecodeGraphState::default();
+        let entry = capture_cuda_decode_graph(
+            CudaDecodeGraphCaptureCtx {
+                key: key.clone(),
+                input_ids: &initial_ids,
+                seqlen_offsets: &[0],
+                position_ids: &[1],
+                block_size: 32,
+                kv_cache: &[],
+                metadata: &metadata,
+                model_metadata: None,
+                activation_dtype: DType::F32,
+                warmup_logits: &warmup_logits,
+                state_indices: None,
+                real_batch: 1,
+                arena_bytes: 0,
+            },
+            |input_ids, _| forward(input_ids),
+            &mut state,
+        )?;
+        assert_eq!(entry.segments.len(), 2, "one segment per host hop");
+        state.insert(entry);
+        for token in [7u32, 2, 11, 7] {
+            let step = CudaGraphDecodeStep {
+                input_ids: tokens(token)?,
+                seqlen_offsets: vec![0],
+                context_lens: vec![(0, 1)],
+                position_ids: vec![1],
+                metadata: metadata.clone(),
+                state_indices: None,
+                real_batch: 1,
+            };
+            let replay = state
+                .replay(&key, &step, CudaDecodeGraphReplayInput::Host)?
+                .expect("captured graph missing");
+            let eager = forward(&step.input_ids)?.to_vec2::<f32>()?;
+            assert_eq!(replay.logits.to_vec2::<f32>()?, eager, "token {token}");
+        }
         Ok(())
     }
 

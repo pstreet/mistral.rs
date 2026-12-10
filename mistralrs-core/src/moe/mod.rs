@@ -4,7 +4,7 @@ mod experts;
 use mistralrs_quant::Shard;
 
 pub(crate) use cpu_moe::{
-    auto_allowed as cpu_moe_auto_allowed, expert_device_for, expert_hot_slots,
+    auto_allowed as cpu_moe_auto_allowed, expert_device_for, expert_hot_bytes,
     min_layers_to_fit as min_cpu_moe_layers_to_fit, offloaded_bytes as cpu_moe_offloaded_bytes,
     placed as cpu_moe_placed,
 };

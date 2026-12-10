@@ -727,8 +727,9 @@ pub struct DeviceOptions {
     pub n_cpu_moe: Option<usize>,
 
     /// VRAM in MB for a cache of the most-routed experts of the layers whose experts are in RAM
-    /// (also MISTRALRS_MOE_HOT_CACHE_MB): those run on the GPU from BF16 copies, the others on
-    /// the CPU. GGUF experts only, off by default. The cache is built at the first request,
+    /// (also MISTRALRS_MOE_HOT_CACHE_MB): those run on the GPU from copies of their GGUF blocks
+    /// (BF16 copies for the types without a GPU MoE kernel), the others on the CPU. GGUF experts
+    /// only, off by default. The cache is built at the first request,
     /// after the KV cache: it takes from the runtime reserve, keep it small.
     #[arg(long, value_name = "MB")]
     #[serde(default)]

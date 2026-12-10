@@ -29,7 +29,11 @@ const PROMPT: [u32; 6] = [3, 17, 42, 9, 28, 51];
 const STEPS: usize = 8;
 
 fn config() -> Result<Config> {
-    serde_json::from_value(with(
+    config_with(json!({}))
+}
+
+fn config_with(extra: serde_json::Value) -> Result<Config> {
+    let moe = with(
         base_config(),
         json!({
             "num_hidden_layers": LAYERS,
@@ -42,8 +46,8 @@ fn config() -> Result<Config> {
             "mlp_only_layers": [],
             "norm_topk_prob": true,
         }),
-    ))
-    .map_err(candle_core::Error::wrap)
+    );
+    serde_json::from_value(with(moe, extra)).map_err(candle_core::Error::wrap)
 }
 
 fn weights() -> Result<RandomWeights> {
@@ -123,6 +127,34 @@ fn build(
     cpu_moe: usize,
 ) -> Result<Model> {
     moe::set_cpu_moe_layers(cpu_moe);
+    load(
+        Load {
+            config: config()?,
+            weights,
+            experts,
+            dtype,
+            attention: AttentionImplementation::Eager,
+        },
+        device,
+    )
+}
+
+struct Load<'a> {
+    config: Config,
+    weights: &'a RandomWeights,
+    experts: Option<&'a Arc<GgufExperts>>,
+    dtype: DType,
+    attention: AttentionImplementation,
+}
+
+fn load(load: Load, device: &Device) -> Result<Model> {
+    let Load {
+        config,
+        weights,
+        experts,
+        dtype,
+        attention,
+    } = load;
     let metadata = NormalLoadingMetadata {
         mapper: DeviceMapSetting::dummy().into_mapper(
             LAYERS,
@@ -140,13 +172,7 @@ fn build(
     if let Some(experts) = experts {
         vb = vb.with_weight_source(experts.clone());
     }
-    Model::new(
-        &config()?,
-        vb,
-        false,
-        metadata,
-        AttentionImplementation::Eager,
-    )
+    Model::new(&config, vb, false, metadata, attention)
 }
 
 /// `[ids.len(), vocab]` f32 logits on the CPU of `ids` appended after `past` cached tokens.
@@ -288,9 +314,215 @@ struct HotRun {
     spread: f32,
 }
 
+/// Every routed expert in RAM, decoded through PagedAttention one token at a time: replaying the
+/// segmented decode graph (one graph per stretch between MoE blocks, the expert hop run eagerly
+/// between them) gives the logits and greedy tokens of the eager steps. `hot_experts` of each
+/// layer run from the VRAM slots, the others on the CPU.
+#[cfg(all(feature = "rocm", not(feature = "cuda")))]
+fn check_segmented_decode_graph(hot_experts: usize) -> Result<()> {
+    use crate::paged_attention::{
+        block_table_rows::BlockTableSnapshot, CacheConfig, CacheEngine, PagedCacheType,
+    };
+    use crate::pipeline::cuda_graph::{
+        capture_cuda_decode_graph, CudaDecodeGraphCaptureCtx, CudaDecodeGraphKey,
+        CudaDecodeGraphReplayInput, CudaDecodeGraphState, CudaGraphDecodeStep,
+    };
+    use crate::pipeline::text_models_inputs_processor::DecodePagedRows;
+    use crate::pipeline::RecurrentBatchKind;
+
+    const BLOCK: usize = 32;
+    let hip = Device::new_hip(0)?;
+    let weights = weights()?;
+    let experts = Arc::new(GgufExperts::new()?);
+    // The HIP paged attention kernels start at a head size of 64.
+    let config = config_with(json!({ "head_dim": 64 }))?;
+    let kv_heads = config.num_key_value_heads;
+    moe::set_cpu_moe_layers(moe::CPU_MOE_ALL_LAYERS);
+    moe::set_expert_hot_cache_bytes(LAYERS * hot_experts * 6 * 32 * 32);
+    let model = load(
+        Load {
+            config,
+            weights: &weights,
+            experts: Some(&experts),
+            dtype: DType::BF16,
+            attention: AttentionImplementation::PagedAttention,
+        },
+        &hip,
+    );
+    moe::set_expert_hot_cache_bytes(0);
+    moe::set_cpu_moe_layers(0);
+    let model = model?;
+    let engine = CacheEngine::new(
+        NormalModel::config(&model),
+        &CacheConfig {
+            block_size: BLOCK,
+            num_gpu_blocks: 1,
+            cache_type: PagedCacheType::Auto,
+            k_cache_type: None,
+            v_cache_type: None,
+            kv_cache_group_ids: vec![0],
+        },
+        DType::BF16,
+        &hip,
+        vec![None; LAYERS],
+    )?;
+    let kv_cache = engine.get_kv_cache().clone();
+
+    // Token `pos` of the one sequence, in slot `pos` of block 0.
+    let decode_step = |token: u32, pos: usize| -> Result<CudaGraphDecodeStep> {
+        let metadata = Arc::new(DecodePagedRows {
+            slot_mappings: vec![vec![pos as i64]],
+            block_tables: BlockTableSnapshot::from_owned_sequence_tables(vec![vec![0]], 1),
+            context_lens: vec![pos + 1],
+            full_context_lens: vec![pos + 1],
+            query_len: 1,
+            block_size: BLOCK,
+            use_standard_metadata: true,
+            max_paged_context_len: BLOCK,
+            sliding_window: None,
+            decode_window: 1,
+            devices: vec![hip.clone()],
+            num_kv_heads: kv_heads,
+        })
+        .build_materialized()
+        .map_err(candle_core::Error::msg)?;
+        Ok(CudaGraphDecodeStep {
+            input_ids: Tensor::new(&[[token]], &hip)?,
+            seqlen_offsets: vec![pos],
+            context_lens: vec![(0, 1)],
+            position_ids: vec![pos + 1],
+            metadata,
+            state_indices: None,
+            real_batch: 1,
+        })
+    };
+    let flash = FlashParams::empty(true);
+    let eager = |step: &CudaGraphDecodeStep| -> Result<Tensor> {
+        let mut ctx = ModelForwardContext::new(
+            &step.seqlen_offsets,
+            &step.context_lens,
+            &step.position_ids,
+            Some((kv_cache.as_slice(), &step.metadata)),
+            &flash,
+        );
+        NormalModel::forward(&model, &step.input_ids, &mut ctx)
+    };
+    // One sequence, one query token: the logits are a single vocab row.
+    let last_row = |logits: &Tensor| -> Result<Tensor> {
+        logits
+            .flatten_all()?
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)
+    };
+    // Greedy decode after the prompt; `graph` replays one captured decode graph for every step.
+    // Also the wall time of every step after the first (the one a graph run captures in).
+    let run = |graph: bool| -> Result<(Vec<Tensor>, Vec<u32>, Vec<f64>)> {
+        let mut logits = Tensor::zeros(1, DType::F32, &Device::Cpu)?;
+        for (pos, &token) in PROMPT.iter().enumerate() {
+            logits = last_row(&eager(&decode_step(token, pos)?)?)?;
+        }
+        let mut state = CudaDecodeGraphState::default();
+        let mut key = None;
+        let (mut rows, mut tokens, mut step_ms) = (Vec::new(), Vec::new(), Vec::new());
+        for pos in PROMPT.len()..PROMPT.len() + STEPS {
+            let next = logits.argmax(0)?.to_scalar::<u32>()?;
+            tokens.push(next);
+            let step = decode_step(next, pos)?;
+            let started = std::time::Instant::now();
+            logits = if !graph {
+                last_row(&eager(&step)?)?
+            } else {
+                if key.is_none() {
+                    let step_key = CudaDecodeGraphKey::new(
+                        &step.input_ids,
+                        &step.metadata,
+                        BLOCK,
+                        RecurrentBatchKind::Decode,
+                    )?;
+                    let warmup_logits = eager(&step)?;
+                    let entry = capture_cuda_decode_graph(
+                        CudaDecodeGraphCaptureCtx {
+                            key: step_key.clone(),
+                            input_ids: &step.input_ids,
+                            seqlen_offsets: &step.seqlen_offsets,
+                            position_ids: &step.position_ids,
+                            block_size: BLOCK,
+                            kv_cache: kv_cache.as_slice(),
+                            metadata: &step.metadata,
+                            model_metadata: None,
+                            activation_dtype: DType::BF16,
+                            warmup_logits: &warmup_logits,
+                            state_indices: None,
+                            real_batch: 1,
+                            arena_bytes: 0,
+                        },
+                        |input_ids, metadata| {
+                            let mut ctx = ModelForwardContext::new(
+                                &step.seqlen_offsets,
+                                &step.context_lens,
+                                &step.position_ids,
+                                Some((kv_cache.as_slice(), metadata)),
+                                &flash,
+                            );
+                            NormalModel::forward(&model, input_ids, &mut ctx)
+                        },
+                        &mut state,
+                    )?;
+                    state.insert(entry);
+                    key = Some(step_key);
+                }
+                let replay = state
+                    .replay(
+                        key.as_ref().unwrap(),
+                        &step,
+                        CudaDecodeGraphReplayInput::Host,
+                    )?
+                    .expect("the decode graph key holds for every step of this block");
+                last_row(&replay.logits)?
+            };
+            if pos > PROMPT.len() {
+                step_ms.push(started.elapsed().as_secs_f64() * 1e3);
+            }
+            rows.push(logits.clone());
+        }
+        Ok((rows, tokens, step_ms))
+    };
+    let median = |mut ms: Vec<f64>| {
+        ms.sort_by(f64::total_cmp);
+        ms[ms.len() / 2]
+    };
+    // Prime the hot slots, then let the cache worker finish its fills.
+    run(false)?;
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let (eager_rows, eager_tokens, eager_ms) = run(false)?;
+    let (graph_rows, graph_tokens, graph_ms) = run(true)?;
+    let eager_rows = Tensor::stack(&eager_rows, 0)?;
+    let spread = (eager_rows.max_all()? - eager_rows.min_all()?)?.to_scalar::<f32>()?;
+    let diff = (Tensor::stack(&graph_rows, 0)? - &eager_rows)?
+        .abs()?
+        .max_all()?
+        .to_scalar::<f32>()?;
+    println!(
+        "segmented decode graph, {hot_experts} hot experts per layer: max_abs_diff {diff:e} over a \
+         logit spread of {spread}; median step {:.3} ms eager, {:.3} ms graph",
+        median(eager_ms),
+        median(graph_ms)
+    );
+    assert!(spread > 1e-3, "constant logits");
+    assert!(
+        diff <= 1e-3 * spread,
+        "{hot_experts} hot experts: graph logits differ by {diff}"
+    );
+    assert_eq!(graph_tokens, eager_tokens, "greedy tokens differ");
+    Ok(())
+}
+
 // One test: the placement policy is process-wide.
 #[test]
 fn routed_experts_in_ram_match_the_whole_gpu_model() -> Result<()> {
+    let _placement = super::PLACEMENT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     check(DType::F32, 1e-4)?;
     check(DType::BF16, 1e-2)?;
     // Three random models per dtype; every measure is printed before any assert.
@@ -312,6 +544,12 @@ fn routed_experts_in_ram_match_the_whole_gpu_model() -> Result<()> {
             "{dtype:?} hot cache: prompt logits differ by {} (bound {bound})",
             run.prompt_diff
         );
+    }
+    // All experts on the CPU, then all of them in the hot slots: a cache that holds every expert
+    // never evicts, so the eager and graph runs take the same path for every pair.
+    #[cfg(all(feature = "rocm", not(feature = "cuda")))]
+    for hot_experts in [0, EXPERTS] {
+        check_segmented_decode_graph(hot_experts)?;
     }
     Ok(())
 }

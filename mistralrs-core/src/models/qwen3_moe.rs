@@ -374,12 +374,9 @@ impl MoeMlp {
             crate::moe::expert_device_for(layer_idx, cfg.num_hidden_layers, &layer_device);
         let moe_cfg = MoEExpertsConfig {
             num_experts: cfg.num_experts,
-            expert_hot_slots: crate::moe::expert_hot_slots(
+            expert_hot_bytes: crate::moe::expert_hot_bytes(
                 expert_device.as_ref(),
                 cfg.num_hidden_layers,
-                cfg.num_experts,
-                cfg.moe_intermediate_size,
-                cfg.hidden_size,
             ),
             expert_device,
             num_experts_per_tok: cfg.num_experts_per_tok,

@@ -76,8 +76,8 @@ pub(crate) fn placed() -> bool {
 
 /// VRAM for the hot-expert cache of the layers whose routed experts are in RAM
 /// (`--moe-hot-cache-mb`, `MISTRALRS_MOE_HOT_CACHE_MB`): the experts routed most often get a
-/// BF16 copy there and run on the GPU, the others on the CPU. 0 turns it off. Overrides the
-/// environment.
+/// copy there (their GGUF blocks as they are, or BF16 for the types without a quantized GPU MoE
+/// kernel) and run on the GPU, the others on the CPU. 0 turns it off. Overrides the environment.
 pub fn set_expert_hot_cache_bytes(bytes: usize) {
     HOT_CACHE_BYTES.store(bytes.saturating_add(1), Ordering::Relaxed);
 }
@@ -92,31 +92,23 @@ fn hot_cache_bytes() -> usize {
     }
 }
 
-/// Hot-cache slots of a MoE layer whose routed experts sit on `expert_device`: the cache budget
+/// Hot-cache VRAM of a MoE layer whose routed experts sit on `expert_device`: the cache budget
 /// split over the layers with experts in RAM. None when the experts share the layer's device or
-/// the budget holds no slot.
-pub(crate) fn expert_hot_slots(
-    expert_device: Option<&Device>,
-    num_layers: usize,
-    num_experts: usize,
-    inter: usize,
-    hidden: usize,
-) -> Option<usize> {
+/// the budget is off.
+pub(crate) fn expert_hot_bytes(expert_device: Option<&Device>, num_layers: usize) -> Option<usize> {
     expert_device.filter(|d| d.is_cpu())?;
-    let layers = cpu_moe_layers().min(num_layers);
-    slots_per_layer(hot_cache_bytes(), layers, num_experts, inter, hidden)
+    let layers = cpu_moe_layers().min(num_layers).max(1);
+    let bytes = hot_cache_bytes() / layers;
+    (bytes > 0).then_some(bytes)
 }
 
-/// One slot holds an expert's gate, up and down projections in BF16.
-fn slots_per_layer(
-    bytes: usize,
-    layers: usize,
+/// Slots that `layer_bytes` of VRAM hold when one expert's gate, up and down take `slot_bytes`.
+pub(crate) fn hot_slots(
+    layer_bytes: usize,
+    slot_bytes: usize,
     num_experts: usize,
-    inter: usize,
-    hidden: usize,
 ) -> Option<usize> {
-    let slot_bytes = 6 * inter * hidden;
-    let slots = (bytes / layers.max(1) / slot_bytes.max(1)).min(num_experts);
+    let slots = (layer_bytes / slot_bytes.max(1)).min(num_experts);
     (slots > 0).then_some(slots)
 }
 
@@ -152,16 +144,15 @@ mod tests {
     }
 
     #[test]
-    fn the_hot_cache_budget_is_shared_by_the_offloaded_layers() {
-        // Qwen3-30B-A3B: one BF16 slot is 6 * 768 * 2048 bytes (9 MiB).
-        let slot = 6 * 768 * 2048;
-        assert_eq!(slots_per_layer(0, 20, 128, 768, 2048), None);
-        assert_eq!(slots_per_layer(slot - 1, 1, 128, 768, 2048), None);
-        assert_eq!(slots_per_layer(20 * 4 * slot, 20, 128, 768, 2048), Some(4));
-        assert_eq!(
-            slots_per_layer(usize::MAX / 2, 20, 128, 768, 2048),
-            Some(128)
-        );
+    fn the_hot_cache_budget_holds_whole_slots() {
+        // Qwen3-30B-A3B: a BF16 slot is 6 * 768 * 2048 bytes (9 MiB), a Q4_K one 3 * 884736.
+        let bf16 = 6 * 768 * 2048;
+        let q4k = 3 * 768 * 2048 / 256 * 144;
+        assert_eq!(hot_slots(0, bf16, 128), None);
+        assert_eq!(hot_slots(bf16 - 1, bf16, 128), None);
+        assert_eq!(hot_slots(4 * bf16, bf16, 128), Some(4));
+        assert_eq!(hot_slots(4 * bf16, q4k, 128), Some(14));
+        assert_eq!(hot_slots(usize::MAX / 2, q4k, 128), Some(128));
     }
 
     #[test]

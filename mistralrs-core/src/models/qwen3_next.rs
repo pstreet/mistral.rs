@@ -138,16 +138,15 @@ impl Config {
         }
     }
 
-    /// Hot-expert cache slots per MoE block derived from the MB budget; the slot
-    /// cost is the BF16 gate/up/down of one expert.
-    pub fn expert_hot_slots(&self) -> Option<usize> {
+    /// Hot-expert cache VRAM per MoE block from the MB budget, never less than one BF16 slot.
+    pub fn expert_hot_bytes(&self) -> Option<usize> {
         let mb = self.expert_hot_cache_mb?;
         if mb == 0 {
             return None;
         }
-        let slot_bytes = 6 * self.moe_intermediate_size * self.hidden_size;
+        let bf16_slot = 6 * self.moe_intermediate_size * self.hidden_size;
         let blocks = self.num_hidden_layers + self.mtp_layers();
-        Some((mb * 1_000_000 / blocks / slot_bytes).max(1))
+        Some((mb * 1_000_000 / blocks).max(bf16_slot))
     }
 
     /// Paged-KV layers index of the MTP block (right after the main stack).
@@ -492,7 +491,7 @@ impl SparseMoeBlock {
             expert_device: cfg.expert_split_device()?.or_else(|| {
                 crate::moe::expert_device_for(layer_idx, cfg.num_hidden_layers, &layer_device)
             }),
-            expert_hot_slots: cfg.expert_hot_slots(),
+            expert_hot_bytes: cfg.expert_hot_bytes(),
             num_experts_per_tok: cfg.num_experts_per_tok,
             hidden_size: cfg.hidden_size,
             moe_intermediate_size: cfg.moe_intermediate_size,

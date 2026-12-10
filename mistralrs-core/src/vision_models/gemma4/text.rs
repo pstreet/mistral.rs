@@ -1056,7 +1056,7 @@ impl DecoderLayer {
             let moe_cfg = MoEExpertsConfig {
                 num_experts,
                 expert_device: cfg.expert_split_device()?,
-                expert_hot_slots: None,
+                expert_hot_bytes: None,
                 num_experts_per_tok: top_k,
                 hidden_size: cfg.hidden_size,
                 moe_intermediate_size: expert_inter,

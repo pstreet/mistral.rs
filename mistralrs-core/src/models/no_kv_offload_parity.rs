@@ -140,6 +140,9 @@ fn check(dtype: DType, relative: f32) -> Result<()> {
 // One test: the flag is process-wide.
 #[test]
 fn a_kv_cache_in_ram_matches_the_gpu_cache() -> Result<()> {
+    let _placement = super::PLACEMENT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     // A CPU cache stores F32 K and V in F16 (MISTRALRS_CPU_KV_F32=1 keeps F32): F16 rounding.
     // BF16: the CPU and HIP attention kernels round differently, a few BF16 ulps of the spread.
     check(DType::F32, 5e-3)?;

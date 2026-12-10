@@ -50,7 +50,7 @@ pub struct MoEExperts {
     world_size: usize,
     // Expert-split placement; None when experts share the layer device
     expert_device: Option<Device>,
-    expert_hot_slots: Option<usize>,
+    expert_hot_bytes: Option<usize>,
     expert_inter: usize,
     expert_hidden: usize,
     // Hot-expert VRAM cache for split lanes, built lazily on the first forward
@@ -272,7 +272,7 @@ impl MoEExperts {
             all_reduce: SumAllReduce::new(comm),
             world_size: comm.world_size(),
             expert_device: cfg.expert_device.clone(),
-            expert_hot_slots: cfg.expert_hot_slots,
+            expert_hot_bytes: cfg.expert_hot_bytes,
             expert_inter: cfg.moe_intermediate_size,
             expert_hidden: cfg.hidden_size,
             #[cfg(any(feature = "cuda", feature = "rocm"))]
@@ -333,29 +333,22 @@ impl MoEExperts {
     /// # Returns
     /// Output tensor of shape [batch, seq_len, hidden_dim]
     pub fn forward(&self, xs: &Tensor, topk_weights: Tensor, topk_ids: &Tensor) -> Result<Tensor> {
+        if let Some(lane) = self.split_lane(xs) {
+            let lane = Arc::new(lane);
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
+            if let Some(ys) = crate::pipeline::graph_segments::split_capture(
+                lane.clone(),
+                &[xs, &topk_weights, topk_ids],
+                xs.shape(),
+                xs.dtype(),
+            )? {
+                return Ok(ys);
+            }
+            return lane.forward(xs, &topk_weights, topk_ids);
+        }
         let (batch_size, seq_len, hidden_dim) = xs.dims3()?;
         let shape = MoEForwardShape::new(batch_size, seq_len, hidden_dim);
         let original_device = xs.device().clone();
-        #[cfg(any(feature = "cuda", feature = "rocm"))]
-        if self.expert_hot_slots.is_some() && self.expert_device.is_some() {
-            if let Some(hot) = self.hot_cache(xs) {
-                let xs_flat_gpu = xs.reshape(shape.flat())?;
-                let MoEExpertsBackendImpl::Fast(cold) = &self.backend else {
-                    candle_core::bail!("expert hot cache requires the Fast backend");
-                };
-                if let Some(ys) = hot.try_forward_split(hot_cache::HotForward {
-                    xs,
-                    xs_flat: &xs_flat_gpu,
-                    topk_weights: &topk_weights,
-                    topk_ids,
-                    cold,
-                    config: self.forward_config(),
-                    shape,
-                })? {
-                    return Ok(ys.reshape(shape.output())?);
-                }
-            }
-        }
         // Expert-split lanes bridge each MoE block over to the experts' device; routing
         // (already computed by the caller) rides along as [num_tokens, top_k] tensors.
         let (xs, xs_flat, topk_weights, topk_ids) = match &self.expert_device {
@@ -419,6 +412,30 @@ impl MoEExperts {
         }
     }
 
+    /// The CPU hop of this block when its routed experts sit in RAM away from `xs`, with the
+    /// Fast backend on one rank and no LoRA; None runs the generic bridge.
+    fn split_lane(&self, xs: &Tensor) -> Option<SplitLane> {
+        let expert_device = self.expert_device.as_ref()?;
+        let MoEExpertsBackendImpl::Fast(cold) = &self.backend else {
+            return None;
+        };
+        if expert_device.same_device(xs.device()) || self.world_size > 1 || self.lora_site.is_some()
+        {
+            return None;
+        }
+        Some(SplitLane {
+            cold: cold.clone(),
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
+            hot: self
+                .expert_hot_bytes
+                .is_some()
+                .then(|| self.hot_cache(xs))
+                .flatten(),
+            expert_device: expert_device.clone(),
+            config: self.forward_config(),
+        })
+    }
+
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn hot_cache(&self, xs: &Tensor) -> Option<Arc<hot_cache::HotExpertCache>> {
         self.hot_cache
@@ -428,7 +445,7 @@ impl MoEExperts {
 
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn build_hot_cache(&self, xs: &Tensor) -> Option<Arc<hot_cache::HotExpertCache>> {
-        let slots = self.expert_hot_slots?;
+        let layer_bytes = self.expert_hot_bytes?;
         let gpu_role = {
             #[cfg(feature = "rocm")]
             {
@@ -446,10 +463,12 @@ impl MoEExperts {
             return None;
         };
         match hot_cache::HotExpertCache::new(
-            slots,
-            self.num_experts,
-            self.expert_inter,
-            self.expert_hidden,
+            hot_cache::HotCacheShape {
+                layer_bytes,
+                num_experts: self.num_experts,
+                inter: self.expert_inter,
+                hidden: self.expert_hidden,
+            },
             xs.device(),
             hot_cache::HotSources {
                 gate: fast.fused_gate_proj.clone(),
@@ -457,11 +476,75 @@ impl MoEExperts {
                 down: fast.fused_down_proj.clone(),
             },
         ) {
-            Ok(cache) => Some(Arc::new(cache)),
+            Ok(Some(cache)) => Some(Arc::new(cache)),
+            Ok(None) => {
+                mistralrs_quant::log::once_log_info(
+                    "MoE expert hot cache off: its budget holds no slot of these experts",
+                );
+                None
+            }
             Err(err) => {
                 tracing::error!("expert hot cache unavailable: {err}");
                 None
             }
         }
+    }
+}
+
+/// The CPU hop of a MoE block whose routed experts sit in RAM: the experts in the hot slots run
+/// from VRAM, the others on the CPU. A decode graph capture keeps it as a host boundary.
+struct SplitLane {
+    cold: FastExpertsWeights,
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    hot: Option<Arc<hot_cache::HotExpertCache>>,
+    expert_device: Device,
+    config: MoEForwardConfig,
+}
+
+impl SplitLane {
+    fn forward(&self, xs: &Tensor, topk_weights: &Tensor, topk_ids: &Tensor) -> Result<Tensor> {
+        let (batch_size, seq_len, hidden_dim) = xs.dims3()?;
+        let shape = MoEForwardShape::new(batch_size, seq_len, hidden_dim);
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        if let Some(hot) = &self.hot {
+            let xs_flat = xs.reshape(shape.flat())?;
+            if let Some(ys) = hot.try_forward_split(hot_cache::HotForward {
+                xs,
+                xs_flat: &xs_flat,
+                topk_weights,
+                topk_ids,
+                cold: &self.cold,
+                config: self.config,
+                shape,
+            })? {
+                return ys.reshape(shape.output());
+            }
+        }
+        let host_xs = xs.to_device(&self.expert_device)?;
+        let host_flat = host_xs.reshape(shape.flat())?;
+        let forward = MoEForward {
+            xs: &host_xs,
+            xs_flat: &host_flat,
+            topk_weights: &topk_weights.to_device(&self.expert_device)?,
+            topk_ids: &topk_ids.to_device(&self.expert_device)?,
+            original_dtype: xs.dtype(),
+            shape,
+            lora: None,
+        };
+        self.cold
+            .forward_impl(&forward, self.config)
+            .map_err(|err| err.context("moe experts forward"))?
+            .to_device(xs.device())?
+            .reshape(shape.output())
+    }
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+impl crate::pipeline::graph_segments::HostBoundary for SplitLane {
+    fn run(&self, inputs: &[Tensor]) -> Result<Tensor> {
+        let [xs, topk_weights, topk_ids] = inputs else {
+            candle_core::bail!("a MoE host boundary takes xs, topk weights and topk ids");
+        };
+        self.forward(xs, topk_weights, topk_ids)
     }
 }
