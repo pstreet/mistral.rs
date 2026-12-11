@@ -714,7 +714,9 @@ pub struct DeviceOptions {
 
     /// Keep the routed experts of every MoE layer in RAM (also MISTRALRS_CPU_MOE=1): attention,
     /// norms, the router and shared experts stay on the GPU; only the hidden states of each MoE
-    /// block and its top-k routing cross over.
+    /// block and its top-k routing cross over. On ROCm, batches of at least 384 tokens
+    /// (MISTRALRS_MOE_GPU_PREFILL_MIN_TOKENS, 0 turns it off) copy their routed GGUF experts to
+    /// the GPU and run them there.
     #[arg(long, conflicts_with = "n_cpu_moe")]
     #[serde(default)]
     pub cpu_moe: bool,

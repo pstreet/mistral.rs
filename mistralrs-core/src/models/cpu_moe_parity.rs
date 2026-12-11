@@ -11,7 +11,7 @@ use mistralrs_quant::{
 };
 use serde_json::json;
 
-use super::multi_token_parity::{base_config, fresh, with, RandomWeights};
+use super::multi_token_parity::{base_config, fresh, with, RandomWeights, VOCAB};
 use super::qwen3_moe::{Config, Model};
 use crate::{
     device_map::DeviceMapSetting,
@@ -68,11 +68,12 @@ fn weights() -> Result<RandomWeights> {
 struct GgufExperts(HashMap<String, Tensor>);
 
 impl GgufExperts {
-    fn new() -> Result<Self> {
+    /// `dim` is both the hidden and the expert intermediate size.
+    fn new(dim: usize) -> Result<Self> {
         let mut stacks = HashMap::new();
         for layer in 0..LAYERS {
             for proj in ["gate_proj", "up_proj", "down_proj"] {
-                let w = Tensor::randn(0f32, 0.3, (EXPERTS, 32, 32), &Device::Cpu)?;
+                let w = Tensor::randn(0f32, 0.3, (EXPERTS, dim, dim), &Device::Cpu)?;
                 stacks.insert(format!("model.layers.{layer}.mlp.experts.{proj}"), w);
             }
         }
@@ -248,7 +249,7 @@ fn check_hot_cache(dtype: DType) -> Result<HotRun> {
 
     let hip = Device::new_hip(0)?;
     let weights = weights()?;
-    let experts = Arc::new(GgufExperts::new()?);
+    let experts = Arc::new(GgufExperts::new(32)?);
     let (reference, reference_tokens) =
         greedy(&build(&weights, Some(&experts), &hip, dtype, 0)?, &hip)?;
     let spread = (reference.max_all()? - reference.min_all()?)?.to_scalar::<f32>()?;
@@ -331,9 +332,10 @@ fn check_segmented_decode_graph(hot_experts: usize) -> Result<()> {
     use crate::pipeline::RecurrentBatchKind;
 
     const BLOCK: usize = 32;
-    let hip = Device::new_hip(0)?;
+    // Its own stream: a capture on the shared one would swallow other tests' kernels.
+    let hip = Device::new_hip_with_stream(0)?;
     let weights = weights()?;
-    let experts = Arc::new(GgufExperts::new()?);
+    let experts = Arc::new(GgufExperts::new(32)?);
     // The HIP paged attention kernels start at a head size of 64.
     let config = config_with(json!({ "head_dim": 64 }))?;
     let kv_heads = config.num_key_value_heads;
@@ -491,10 +493,23 @@ fn check_segmented_decode_graph(hot_experts: usize) -> Result<()> {
         ms.sort_by(f64::total_cmp);
         ms[ms.len() / 2]
     };
-    // Prime the hot slots, then let the cache worker finish its fills.
-    run(false)?;
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    let (eager_rows, eager_tokens, eager_ms) = run(false)?;
+    // Prime the hot slots until two eager runs agree: the cache worker has finished its fills.
+    const SETTLE_RUNS: usize = 20;
+    let mut eager = run(false)?;
+    for _ in 0..SETTLE_RUNS {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let next = run(false)?;
+        let settled = (Tensor::stack(&next.0, 0)? - Tensor::stack(&eager.0, 0)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?
+            == 0.0;
+        eager = next;
+        if settled {
+            break;
+        }
+    }
+    let (eager_rows, eager_tokens, eager_ms) = eager;
     let (graph_rows, graph_tokens, graph_ms) = run(true)?;
     let eager_rows = Tensor::stack(&eager_rows, 0)?;
     let spread = (eager_rows.max_all()? - eager_rows.min_all()?)?.to_scalar::<f32>()?;
@@ -514,6 +529,68 @@ fn check_segmented_decode_graph(hot_experts: usize) -> Result<()> {
         "{hot_experts} hot experts: graph logits differ by {diff}"
     );
     assert_eq!(graph_tokens, eager_tokens, "greedy tokens differ");
+    Ok(())
+}
+
+/// A 400-token prompt with every routed expert in RAM: past the streaming threshold the experts
+/// run on the GPU, streamed in, and give the logits of the model kept whole on `hip:0` (same
+/// kernels on the same blocks), while the CPU experts part from it by their Q8_K activations.
+fn check_streamed_prefill() -> Result<()> {
+    const PROMPT_LEN: usize = 400;
+    // The grouped MMQ prefill of 32-wide experts is not reliable (NaN at times, resident or not):
+    // experts of one Q8_0 block per 256 columns.
+    const DIM: usize = 256;
+    let hip = Device::new_hip(0)?;
+    let weights = weights()?;
+    let experts = Arc::new(GgufExperts::new(DIM)?);
+    let prompt: Vec<u32> = (0..PROMPT_LEN)
+        .map(|i| ((7 * i + 3) % VOCAB) as u32)
+        .collect();
+    let model = |cpu_moe: usize| -> Result<Model> {
+        moe::set_cpu_moe_layers(cpu_moe);
+        let model = load(
+            Load {
+                config: config_with(json!({
+                    "max_position_embeddings": 1024,
+                    "hidden_size": DIM,
+                    "moe_intermediate_size": DIM,
+                }))?,
+                weights: &weights,
+                experts: Some(&experts),
+                dtype: DType::F32,
+                attention: AttentionImplementation::Eager,
+            },
+            &hip,
+        );
+        moe::set_cpu_moe_layers(0);
+        model
+    };
+    let reference = step(&model(0)?, &hip, &prompt, 0)?;
+    let in_ram = model(moe::CPU_MOE_ALL_LAYERS)?;
+    let prefill = |min_tokens: usize| -> Result<Tensor> {
+        moe::set_gpu_prefill_min_tokens(min_tokens);
+        for cache in in_ram.cache().normal().0.iter_mut() {
+            cache.reset();
+        }
+        step(&in_ram, &hip, &prompt, 0)
+    };
+    let on_cpu = prefill(0);
+    let streamed = prefill(PROMPT_LEN - 16);
+    let on_cpu = on_cpu?;
+    let streamed = streamed?;
+    let spread = (reference.max_all()? - reference.min_all()?)?.to_scalar::<f32>()?;
+    let diff = |logits: &Tensor| -> Result<f32> {
+        (logits - &reference)?.abs()?.max_all()?.to_scalar::<f32>()
+    };
+    let (streamed_diff, cpu_diff) = (diff(&streamed)?, diff(&on_cpu)?);
+    println!(
+        "{PROMPT_LEN}-token prefill, logit spread {spread}: streamed max_abs_diff {streamed_diff:e}, \
+         CPU experts {cpu_diff:e}"
+    );
+    assert!(
+        streamed_diff < 1e-3 * spread,
+        "streamed prefill logits differ by {streamed_diff}"
+    );
     Ok(())
 }
 
@@ -545,9 +622,18 @@ fn routed_experts_in_ram_match_the_whole_gpu_model() -> Result<()> {
             run.prompt_diff
         );
     }
+    check_streamed_prefill()
+}
+
+#[cfg(all(feature = "rocm", not(feature = "cuda")))]
+#[test]
+#[ignore = "captures decode graphs, which pause the HIP event tracking of the process: run alone"]
+fn segmented_decode_graph_matches_eager_with_experts_in_ram() -> Result<()> {
+    let _placement = super::PLACEMENT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     // All experts on the CPU, then all of them in the hot slots: a cache that holds every expert
     // never evicts, so the eager and graph runs take the same path for every pair.
-    #[cfg(all(feature = "rocm", not(feature = "cuda")))]
     for hot_experts in [0, EXPERTS] {
         check_segmented_decode_graph(hot_experts)?;
     }

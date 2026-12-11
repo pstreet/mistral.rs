@@ -1,6 +1,8 @@
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 #[cfg(feature = "rocm")]
+use super::slots::{SlotPairs, SlotSet};
+#[cfg(feature = "rocm")]
 use candle_core::quantized::QTensor;
 use candle_core::{DType, Device, Result, Tensor};
 
@@ -57,113 +59,68 @@ enum SlotStore {
     Quantized(QuantizedSlots),
 }
 
+/// Quantized slots and the `[experts, n, k]` stacks in RAM they are filled from.
 #[cfg(feature = "rocm")]
 struct QuantizedSlots {
-    weights: FastExpertsWeights,
-    stacks: [QuantizedStack; 3],
-}
-
-/// One projection: `[slots, n, k]` blocks in VRAM, filled from the `[experts, n, k]` source in RAM.
-#[cfg(feature = "rocm")]
-struct QuantizedStack {
-    slots: Arc<QTensor>,
-    source: Arc<QTensor>,
-    expert_bytes: usize,
+    set: SlotSet,
+    sources: [Arc<QTensor>; 3],
 }
 
 #[cfg(feature = "rocm")]
-impl QuantizedStack {
-    fn new(source: Arc<QTensor>, slots: usize, device: &Device) -> Result<Self> {
-        let (_, n, k) = source.shape().dims3()?;
-        let expert_bytes = expert_bytes(&source)?;
-        let storage = candle_core::quantized::QStorage::from_data(
-            std::borrow::Cow::Owned(vec![0u8; slots * expert_bytes]),
-            device,
-            source.dtype(),
-        )?;
-        Ok(Self {
-            slots: Arc::new(QTensor::new(storage, (slots, n, k))?),
-            source,
-            expert_bytes,
-        })
+impl QuantizedSlots {
+    /// The expert's blocks of each projection in fresh VRAM buffers: the upload runs before the
+    /// state lock is taken, so a pageable host copy never stalls serving.
+    fn stage(&self, expert: usize, device: &Device) -> Result<Vec<Tensor>> {
+        self.sources
+            .iter()
+            .zip(&self.set.stacks)
+            .map(|(source, stack)| {
+                let data = source.data()?;
+                let start = expert * stack.expert_bytes;
+                Tensor::from_slice(
+                    &data[start..start + stack.expert_bytes],
+                    stack.expert_bytes,
+                    device,
+                )
+            })
+            .collect()
     }
 
-    fn method(&self) -> Result<Arc<dyn QuantMethod>> {
-        Ok(Arc::new(mistralrs_quant::GgufMatMul::new(
-            mistralrs_quant::QuantMethodConfig::Gguf {
-                q_weight: self.slots.clone(),
-                b: None,
-            },
-        )?))
-    }
-
-    /// The expert's blocks in a fresh VRAM buffer: the upload runs before the state lock is
-    /// taken, so a pageable host copy never stalls serving.
-    fn stage(&self, expert: usize, device: &Device) -> Result<Tensor> {
-        let data = self.source.data()?;
-        let start = expert * self.expert_bytes;
-        Tensor::from_slice(
-            &data[start..start + self.expert_bytes],
-            self.expert_bytes,
-            device,
-        )
-    }
-
-    /// Enqueues the device copy of a staged expert into `slot` on the serving stream.
-    fn write(&self, slot: usize, staged: &Tensor) -> Result<()> {
+    /// Enqueues the device copies of a staged expert into `slot` on the serving stream.
+    fn write(&self, slot: usize, staged: &[Tensor]) -> Result<()> {
         use candle_core::hip_backend::cudarc::driver::{sys, DevicePtr};
 
-        let stream = staged.device().as_hip_device()?.cuda_stream();
-        let (storage, layout) = staged.storage_and_layout();
-        let candle_core::Storage::Hip(src) = &*storage else {
-            candle_core::bail!("hot cache staging must live on the GPU");
-        };
-        let src = src
-            .as_cuda_slice::<u8>()?
-            .slice(layout.start_offset()..layout.start_offset() + self.expert_bytes);
-        let (src_ptr, _src_guard) = src.device_ptr(&stream);
-        let (dst_ptr, _dst_guard) = self.slots.device_ptr_with_guard(&stream)?;
-        // SAFETY: both ranges lie inside live allocations of at least `expert_bytes` on `stream`.
-        let code = unsafe {
-            sys::hipMemcpyAsync(
-                dst_ptr.add(slot * self.expert_bytes) as *mut std::ffi::c_void,
-                src_ptr as *const std::ffi::c_void,
-                self.expert_bytes,
-                sys::CU_MEMCPY_DEVICE_TO_DEVICE,
-                stream.cu_stream(),
-            )
-        };
-        if code != 0 {
-            candle_core::bail!("hot cache slot copy failed with HIP code {code}");
+        for (stack, staged) in self.set.stacks.iter().zip(staged) {
+            let stream = staged.device().as_hip_device()?.cuda_stream();
+            let (storage, layout) = staged.storage_and_layout();
+            let candle_core::Storage::Hip(src) = &*storage else {
+                candle_core::bail!("hot cache staging must live on the GPU");
+            };
+            let src = src.as_cuda_slice::<u8>()?.slice(layout.start_offset()..);
+            let (src_ptr, _src_guard) = src.device_ptr(&stream);
+            // SAFETY: the staged buffer holds one expert and lives until the copy is enqueued on
+            // the stream that frees it.
+            unsafe {
+                stack.copy_in(
+                    slot,
+                    1,
+                    src_ptr as *const std::ffi::c_void,
+                    sys::CU_MEMCPY_DEVICE_TO_DEVICE,
+                    &stream,
+                )?;
+            }
         }
         Ok(())
     }
 }
 
-/// Bytes of one expert of a `[experts, n, k]` GGUF stack.
-#[cfg(feature = "rocm")]
-fn expert_bytes(stack: &QTensor) -> Result<usize> {
-    let (_, n, k) = stack.shape().dims3()?;
-    let dtype = stack.dtype();
-    Ok(n * k / dtype.block_size() * dtype.type_size())
-}
-
-/// The RAM experts the quantized slots can serve: GGUF stacks of types the HIP MoE decode and
-/// grouped MMQ kernels both run, gate and up of one type. None keeps BF16 slots.
+/// The RAM experts the quantized slots can serve; None keeps BF16 slots.
 #[cfg(feature = "rocm")]
 fn quantized_sources(device: &Device, sources: &HotSources) -> Option<[Arc<QTensor>; 3]> {
-    if !device.is_hip() {
-        return None;
-    }
-    let stacks = [
-        sources.gate.get_qtensor()?,
-        sources.up.get_qtensor()?,
-        sources.down.get_qtensor()?,
-    ];
-    let served = stacks
-        .iter()
-        .all(|q| q.device().is_cpu() && mistralrs_quant::supports_mmq(q.dtype()));
-    (served && stacks[0].dtype() == stacks[1].dtype()).then_some(stacks)
+    device
+        .is_hip()
+        .then(|| super::slots::served_sources(&sources.gate, &sources.up, &sources.down))
+        .flatten()
 }
 
 /// VRAM of one slot: the three projections of one expert in the slot storage.
@@ -174,7 +131,7 @@ fn slot_bytes(
 ) -> Result<usize> {
     #[cfg(feature = "rocm")]
     if let Some(stacks) = quantized {
-        return stacks.iter().map(|q| expert_bytes(q)).sum();
+        return stacks.iter().map(|q| super::slots::expert_bytes(q)).sum();
     }
     Ok(6 * inter * hidden)
 }
@@ -276,15 +233,9 @@ fn run_fill(job: &FillJob) -> Result<()> {
         }
         #[cfg(feature = "rocm")]
         SlotStore::Quantized(quantized) => {
-            let staged = quantized
-                .stacks
-                .iter()
-                .map(|stack| stack.stage(expert, device))
-                .collect::<Result<Vec<_>>>()?;
+            let staged = quantized.stage(expert, device)?;
             let mut state = shared.state.lock().unwrap();
-            for (stack, staged) in quantized.stacks.iter().zip(&staged) {
-                stack.write(slot, staged)?;
-            }
+            quantized.write(slot, &staged)?;
             state.publish(slot, expert);
         }
     }
@@ -376,22 +327,10 @@ impl HotExpertCache {
         };
         #[cfg(feature = "rocm")]
         let store = match quantized {
-            Some([gate, up, down]) => {
-                let stacks = [
-                    QuantizedStack::new(gate, slots, device)?,
-                    QuantizedStack::new(up, slots, device)?,
-                    QuantizedStack::new(down, slots, device)?,
-                ];
-                SlotStore::Quantized(QuantizedSlots {
-                    weights: FastExpertsWeights {
-                        fused_gate_proj: stacks[0].method()?,
-                        fused_up_proj: stacks[1].method()?,
-                        fused_down_proj: stacks[2].method()?,
-                        sharded: false,
-                    },
-                    stacks,
-                })
-            }
+            Some(sources) => SlotStore::Quantized(QuantizedSlots {
+                set: SlotSet::like(&sources, slots, device)?,
+                sources,
+            }),
             None => Self::bf16_store(slots, inter, hidden, device)?,
         };
         #[cfg(not(feature = "rocm"))]
@@ -399,7 +338,7 @@ impl HotExpertCache {
         let kind = match &store {
             SlotStore::Bf16 { .. } => "BF16".to_string(),
             #[cfg(feature = "rocm")]
-            SlotStore::Quantized(q) => format!("{:?}", q.stacks[0].source.dtype()),
+            SlotStore::Quantized(q) => format!("{:?}", q.sources[0].dtype()),
         };
         mistralrs_quant::log::once_log_info(format!(
             "MoE expert hot cache: {slots} {kind} slots per layer of {slot_bytes} bytes"
@@ -448,10 +387,12 @@ impl HotExpertCache {
         let weights_cpu = f.topk_weights.flatten_all()?.to_device(&Device::Cpu)?;
         let topk_ids_host: Vec<u32> = ids_cpu.to_vec1()?;
         let weights_host: Vec<f32> = weights_cpu.to_vec1()?;
-        let _ = cache_sender().send(CacheMsg::Route {
+        // Shipped once this step has taken its slots: sent earlier, its own cold experts could
+        // win the admission and evict the slots it is about to read.
+        let route = CacheMsg::Route {
             shared: shared.clone(),
             ids: ids_cpu,
-        });
+        };
 
         // Held until the hot matmuls are enqueued: the fill worker evicts and rewrites slots in
         // place on the same device stream, under this lock. Released earlier, an eviction could
@@ -473,6 +414,8 @@ impl HotExpertCache {
         }
         // No filled slot means nothing to serve from VRAM this step.
         if hot.is_empty() {
+            drop(state);
+            let _ = cache_sender().send(route);
             return Ok(None);
         }
         let (idx_t, hot_rows) = match &shared.store {
@@ -485,6 +428,7 @@ impl HotExpertCache {
             }
         };
         drop(state);
+        let _ = cache_sender().send(route);
 
         // Cold path: CPU gather for the pairs whose experts are not cached.
         let (all_idx, all_rows) = if cold_pairs.is_empty() {
@@ -667,100 +611,23 @@ impl HotShared {
         hot: &[HotPair],
         weights_host: &[f32],
     ) -> Result<(Tensor, Tensor)> {
-        let (topk, hidden, n_hot) = (f.topk_ids.dims()[1], f.shape.hidden_dim, hot.len());
-        let dev = f.xs.device();
-        let tokens: Vec<u32> = hot.iter().map(|h| (h.pair / topk) as u32).collect();
-        let slot_ids: Vec<u32> = hot.iter().map(|h| h.slot).collect();
-        let weights: Vec<f32> = hot.iter().map(|h| weights_host[h.pair]).collect();
-        let idx_t = Tensor::from_vec(tokens, n_hot, dev)?;
-        let slot_ids = Tensor::from_vec(slot_ids, (n_hot, 1), dev)?;
-        let weights = Tensor::from_vec(weights, (n_hot, 1), dev)?;
-        let xs_flat = f.xs_flat.index_select(&idx_t, 0)?;
-        let shape = if f.shape.phase.is_prefill() {
-            MoEForwardShape::new(1, n_hot, hidden)
-        } else {
-            MoEForwardShape::new(n_hot, 1, hidden)
-        };
-        let xs = xs_flat.reshape(shape.output())?;
-        let forward = MoEForward {
-            xs: &xs,
-            xs_flat: &xs_flat,
-            topk_weights: &weights,
-            topk_ids: &slot_ids,
-            original_dtype: f.xs.dtype(),
-            shape,
-            lora: None,
-        };
-        let config = MoEForwardConfig {
-            num_experts: self.slots,
-            num_experts_per_tok: 1,
-            act: f.config.act,
-        };
-        let rows = quantized
-            .weights
-            .forward_impl(&forward, config)?
-            .reshape((n_hot, hidden))?
-            .to_dtype(f.xs.dtype())?;
-        Ok((idx_t, rows))
+        let topk = f.topk_ids.dims()[1];
+        let mut pairs = SlotPairs::default();
+        for h in hot {
+            pairs.push((h.pair / topk) as u32, h.slot, weights_host[h.pair]);
+        }
+        quantized
+            .set
+            .rows(f.xs_flat, f.shape.phase.is_prefill(), f.config.act, pairs)
     }
 }
 
 #[cfg(all(test, feature = "rocm"))]
 mod tests {
-    use candle_core::quantized::GgmlDType;
-    use mistralrs_quant::{GgufMatMul, QuantMethodConfig};
-
+    use super::super::test_support::{
+        cold, on_cpu, on_gpu, relative, routed, sources, Dims, Routed, QWEN3_30B_A3B, SMALL,
+    };
     use super::*;
-    use crate::layers::Activation;
-
-    #[derive(Clone, Copy)]
-    struct Dims {
-        experts: usize,
-        topk: usize,
-        inter: usize,
-        hidden: usize,
-    }
-
-    // One Q4_K super-block per row.
-    const SMALL: Dims = Dims {
-        experts: 8,
-        topk: 2,
-        inter: 256,
-        hidden: 256,
-    };
-
-    const QWEN3_30B_A3B: Dims = Dims {
-        experts: 128,
-        topk: 8,
-        inter: 768,
-        hidden: 2048,
-    };
-
-    impl Dims {
-        fn config(self) -> MoEForwardConfig {
-            MoEForwardConfig {
-                num_experts: self.experts,
-                num_experts_per_tok: self.topk,
-                act: Activation::Silu,
-            }
-        }
-    }
-
-    fn sources(d: Dims) -> Result<HotSources> {
-        let stack = |n: usize, k: usize| -> Result<Arc<dyn QuantMethod>> {
-            let w = Tensor::randn(0f32, 0.05, (d.experts, n, k), &Device::Cpu)?;
-            let q = QTensor::quantize_onto(&w, GgmlDType::Q4K, &Device::Cpu)?;
-            Ok(Arc::new(GgufMatMul::new(QuantMethodConfig::Gguf {
-                q_weight: Arc::new(q),
-                b: None,
-            })?))
-        };
-        Ok(HotSources {
-            gate: stack(d.inter, d.hidden)?,
-            up: stack(d.inter, d.hidden)?,
-            down: stack(d.hidden, d.inter)?,
-        })
-    }
 
     fn copy(sources: &HotSources) -> HotSources {
         HotSources {
@@ -806,37 +673,6 @@ mod tests {
         Ok(cache)
     }
 
-    struct Routed {
-        xs: Tensor,
-        ids: Tensor,
-        weights: Tensor,
-    }
-
-    /// `tokens` F32 rows on `hip:0`, each routed to `topk` distinct experts.
-    fn routed(d: Dims, tokens: usize, hip: &Device) -> Result<Routed> {
-        let stride = d.experts / d.topk;
-        let ids: Vec<u32> = (0..tokens)
-            .flat_map(|t| (0..d.topk).map(move |j| ((13 * t + j * stride) % d.experts) as u32))
-            .collect();
-        let weights: Vec<f32> = (0..tokens * d.topk)
-            .map(|i| 1.0 / (2 + i % d.topk) as f32)
-            .collect();
-        Ok(Routed {
-            xs: Tensor::randn(0f32, 1.0, (1, tokens, d.hidden), hip)?,
-            ids: Tensor::from_vec(ids, (tokens, d.topk), hip)?,
-            weights: Tensor::from_vec(weights, (tokens, d.topk), hip)?,
-        })
-    }
-
-    fn cold(sources: &HotSources) -> FastExpertsWeights {
-        FastExpertsWeights {
-            fused_gate_proj: sources.gate.clone(),
-            fused_up_proj: sources.up.clone(),
-            fused_down_proj: sources.down.clone(),
-            sharded: false,
-        }
-    }
-
     fn served(
         d: Dims,
         cache: &HotExpertCache,
@@ -858,67 +694,6 @@ mod tests {
             })?
             .expect("filled slots serve the step");
         ys.to_dtype(DType::F32)?.to_device(&Device::Cpu)
-    }
-
-    /// The same routed experts on the CPU (AVX-VNNI indexed GEMV), as `--n-cpu-moe` runs them.
-    fn on_cpu(d: Dims, cold: &FastExpertsWeights, r: &Routed) -> Result<Tensor> {
-        let xs = r.xs.to_device(&Device::Cpu)?;
-        let (b, s, h) = xs.dims3()?;
-        let shape = MoEForwardShape::new(b, s, h);
-        let xs_flat = xs.reshape(shape.flat())?;
-        let forward = MoEForward {
-            xs: &xs,
-            xs_flat: &xs_flat,
-            topk_weights: &r.weights.to_device(&Device::Cpu)?,
-            topk_ids: &r.ids.to_device(&Device::Cpu)?,
-            original_dtype: DType::F32,
-            shape,
-            lora: None,
-        };
-        cold.forward_gather(&forward, d.config())?
-            .to_dtype(DType::F32)
-    }
-
-    /// The same experts kept whole on the GPU, through the HIP MoE kernels the quantized slots use.
-    fn on_gpu(d: Dims, sources: &HotSources, r: &Routed) -> Result<Tensor> {
-        let upload = |method: &Arc<dyn QuantMethod>| -> Result<Arc<dyn QuantMethod>> {
-            let q = method.get_qtensor().expect("GGUF experts");
-            let storage =
-                candle_core::quantized::QStorage::from_data(q.data()?, r.xs.device(), q.dtype())?;
-            Ok(Arc::new(GgufMatMul::new(QuantMethodConfig::Gguf {
-                q_weight: Arc::new(QTensor::new(storage, q.shape())?),
-                b: None,
-            })?))
-        };
-        let resident = FastExpertsWeights {
-            fused_gate_proj: upload(&sources.gate)?,
-            fused_up_proj: upload(&sources.up)?,
-            fused_down_proj: upload(&sources.down)?,
-            sharded: false,
-        };
-        let (b, s, h) = r.xs.dims3()?;
-        let shape = MoEForwardShape::new(b, s, h);
-        let xs_flat = r.xs.reshape(shape.flat())?;
-        let forward = MoEForward {
-            xs: &r.xs,
-            xs_flat: &xs_flat,
-            topk_weights: &r.weights,
-            topk_ids: &r.ids,
-            original_dtype: DType::F32,
-            shape,
-            lora: None,
-        };
-        resident
-            .forward_impl(&forward, d.config())?
-            .reshape(shape.flat())?
-            .to_dtype(DType::F32)?
-            .to_device(&Device::Cpu)
-    }
-
-    /// RMS error over the reference's RMS: one outlier row of the random draw does not decide it.
-    fn relative(a: &Tensor, reference: &Tensor) -> Result<f32> {
-        let rms = |t: &Tensor| -> Result<f32> { t.sqr()?.mean_all()?.sqrt()?.to_scalar::<f32>() };
-        Ok(rms(&(a - reference)?)? / rms(reference)?)
     }
 
     #[test]
@@ -1000,24 +775,11 @@ mod tests {
             crate::moe::cpu_moe::hot_slots(budget, bf16_slot, d.experts),
             crate::moe::cpu_moe::hot_slots(budget, q4k_slot, d.experts),
         );
-        let median_ms = |run: &dyn Fn() -> Result<Tensor>| -> Result<f64> {
-            run()?;
-            let mut ms = Vec::with_capacity(RUNS);
-            for _ in 0..RUNS {
-                let started = std::time::Instant::now();
-                run()?;
-                ms.push(started.elapsed().as_secs_f64() * 1e3);
-            }
-            ms.sort_by(f64::total_cmp);
-            Ok(ms[RUNS / 2])
-        };
+        let median_ms =
+            |run: &dyn Fn() -> Result<Tensor>| super::super::test_support::median_ms(RUNS, run);
         // The token picks experts 0..8, which both caches hold: the BF16 bmm still runs over all
         // of its slots, the Q4_K kernels over the routed pairs only.
-        let r = Routed {
-            xs: Tensor::randn(0f32, 1.0, (1, 1, d.hidden), &hip)?,
-            ids: Tensor::from_vec((0..d.topk as u32).collect(), (1, d.topk), &hip)?,
-            weights: Tensor::full(1.0 / d.topk as f32, (1, d.topk), &hip)?,
-        };
+        let r = Routed::new(d, (0..d.topk as u32).collect(), &hip)?;
         let cpu_ms = median_ms(&|| on_cpu(d, &cold, &r)?.to_device(&hip))?;
         for (bf16_slots, q4k_slots) in [(9, 33), (d.experts, d.experts)] {
             let bf16 = filled(d, &sources, bf16_slots, false, &hip)?;

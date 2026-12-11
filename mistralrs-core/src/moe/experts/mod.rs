@@ -13,6 +13,12 @@ mod config;
 mod forward;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 mod hot_cache;
+#[cfg(feature = "rocm")]
+mod slots;
+#[cfg(feature = "rocm")]
+mod streamed;
+#[cfg(all(test, feature = "rocm"))]
+mod test_support;
 
 use candle_core::{Device, Result, Tensor};
 use mistralrs_quant::{
@@ -505,6 +511,15 @@ impl SplitLane {
     fn forward(&self, xs: &Tensor, topk_weights: &Tensor, topk_ids: &Tensor) -> Result<Tensor> {
         let (batch_size, seq_len, hidden_dim) = xs.dims3()?;
         let shape = MoEForwardShape::new(batch_size, seq_len, hidden_dim);
+        #[cfg(feature = "rocm")]
+        if crate::moe::cpu_moe::gpu_prefill_min_tokens().is_some_and(|min| shape.num_tokens >= min)
+        {
+            if let Some(ys) =
+                streamed::forward(&self.cold, xs, topk_weights, topk_ids, self.config)?
+            {
+                return Ok(ys);
+            }
+        }
         #[cfg(any(feature = "cuda", feature = "rocm"))]
         if let Some(hot) = &self.hot {
             let xs_flat = xs.reshape(shape.flat())?;

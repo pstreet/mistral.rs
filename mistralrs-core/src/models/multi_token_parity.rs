@@ -19,7 +19,7 @@ use crate::{
     },
 };
 
-const VOCAB: usize = 64;
+pub(super) const VOCAB: usize = 64;
 const LAYERS: usize = 2;
 const PREFIX: usize = 5;
 const DRAFT: usize = 6;

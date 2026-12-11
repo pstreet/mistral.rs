@@ -15,6 +15,35 @@ static LAYERS: AtomicUsize = AtomicUsize::new(0);
 // Stores bytes + 1, as LAYERS.
 static HOT_CACHE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static PLACED: AtomicBool = AtomicBool::new(false);
+// Stores tokens + 1, as LAYERS.
+#[cfg(feature = "rocm")]
+static GPU_PREFILL_TOKENS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(feature = "rocm")]
+const GPU_PREFILL_MIN_TOKENS_ENV: &str = "MISTRALRS_MOE_GPU_PREFILL_MIN_TOKENS";
+/// Below this many tokens a batch reads fewer experts' bytes on the CPU than the GPU copy costs.
+#[cfg(feature = "rocm")]
+const GPU_PREFILL_MIN_TOKENS: usize = 384;
+
+/// Batches of at least this many tokens run the experts kept in RAM on the GPU, streamed in
+/// (`MISTRALRS_MOE_GPU_PREFILL_MIN_TOKENS`, 384 by default, 0 keeps every batch on the CPU).
+#[cfg(feature = "rocm")]
+pub(crate) fn gpu_prefill_min_tokens() -> Option<usize> {
+    let tokens = match GPU_PREFILL_TOKENS.load(Ordering::Relaxed) {
+        0 => std::env::var(GPU_PREFILL_MIN_TOKENS_ENV)
+            .ok()
+            .and_then(|tokens| tokens.trim().parse().ok())
+            .unwrap_or(GPU_PREFILL_MIN_TOKENS),
+        stored => stored - 1,
+    };
+    (tokens > 0).then_some(tokens)
+}
+
+/// Overrides `MISTRALRS_MOE_GPU_PREFILL_MIN_TOKENS`.
+#[cfg(all(test, feature = "rocm"))]
+pub(crate) fn set_gpu_prefill_min_tokens(tokens: usize) {
+    GPU_PREFILL_TOKENS.store(tokens.saturating_add(1), Ordering::Relaxed);
+}
 
 /// Routed experts of the last `layers` layers go to RAM (0 keeps them all on the GPU,
 /// [`ALL_LAYERS`] offloads every layer). Overrides the environment.

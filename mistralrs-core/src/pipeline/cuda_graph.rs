@@ -6249,8 +6249,10 @@ mod tests {
 
     #[cfg(all(feature = "rocm", not(feature = "cuda")))]
     #[test]
+    #[ignore = "captures a decode graph, which pauses the HIP event tracking of the process: run alone"]
     fn segmented_decode_graph_runs_its_host_boundaries_between_graphs() -> anyhow::Result<()> {
-        let device = Device::new_hip(0)?;
+        // Its own stream: a capture on the shared one would swallow other tests' kernels.
+        let device = Device::new_hip_with_stream(0)?;
         let metadata = Arc::new(DecodePagedRows {
             slot_mappings: vec![vec![0]],
             block_tables: BlockTableSnapshot::from_owned_sequence_tables(vec![vec![0]], 1),
