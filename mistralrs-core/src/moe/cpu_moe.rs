@@ -3,7 +3,7 @@
 //! the layer's device; `MoEExperts::forward` sends the hidden states and the top-k routing to the
 //! CPU, runs only the selected experts there, and brings the `[batch, seq, hidden]` output back.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use candle_core::Device;
 
@@ -15,6 +15,8 @@ static LAYERS: AtomicUsize = AtomicUsize::new(0);
 // Stores bytes + 1, as LAYERS.
 static HOT_CACHE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static PLACED: AtomicBool = AtomicBool::new(false);
+// Routed pairs of the hot-cached layers in the low 32 bits, those served from slots in the high 32 bits.
+static HOT_CACHE_PAIRS: AtomicU64 = AtomicU64::new(0);
 // Stores tokens + 1, as LAYERS.
 #[cfg(feature = "rocm")]
 static GPU_PREFILL_TOKENS: AtomicUsize = AtomicUsize::new(0);
@@ -109,6 +111,20 @@ pub(crate) fn placed() -> bool {
 /// kernel) and run on the GPU, the others on the CPU. 0 turns it off. Overrides the environment.
 pub fn set_expert_hot_cache_bytes(bytes: usize) {
     HOT_CACHE_BYTES.store(bytes.saturating_add(1), Ordering::Relaxed);
+}
+
+/// Counts `routed` expert pairs of a hot-cached layer, `hits` of them served from its VRAM slots.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(crate) fn record_hot_cache_pairs(hits: usize, routed: usize) {
+    HOT_CACHE_PAIRS.fetch_add(((hits as u64) << 32) | routed as u64, Ordering::Relaxed);
+}
+
+/// Share of the routed pairs of the hot-cached layers served from VRAM since the last call; None
+/// when no such layer ran.
+pub(crate) fn take_hot_cache_hitrate() -> Option<f64> {
+    let pairs = HOT_CACHE_PAIRS.swap(0, Ordering::Relaxed);
+    let (hits, routed) = (pairs >> 32, pairs & u64::from(u32::MAX));
+    (routed > 0).then(|| hits as f64 / routed as f64)
 }
 
 fn hot_cache_bytes() -> usize {

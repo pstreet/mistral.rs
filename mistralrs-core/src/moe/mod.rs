@@ -8,7 +8,7 @@ pub(crate) use cpu_moe::set_gpu_prefill_min_tokens;
 pub(crate) use cpu_moe::{
     auto_allowed as cpu_moe_auto_allowed, expert_device_for, expert_hot_bytes,
     min_layers_to_fit as min_cpu_moe_layers_to_fit, offloaded_bytes as cpu_moe_offloaded_bytes,
-    placed as cpu_moe_placed,
+    placed as cpu_moe_placed, take_hot_cache_hitrate,
 };
 pub use cpu_moe::{
     cpu_moe_layers, set_cpu_moe_layers, set_expert_hot_cache_bytes,

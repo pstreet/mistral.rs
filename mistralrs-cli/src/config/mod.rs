@@ -283,6 +283,8 @@ pub struct DeviceOptionsToml {
     #[serde(default)]
     pub no_kv_offload: Option<bool>,
     #[serde(default)]
+    pub cpu_ple: Option<bool>,
+    #[serde(default)]
     pub topology: Option<PathBuf>,
     #[serde(default)]
     pub hf_cache: Option<PathBuf>,
@@ -403,6 +405,7 @@ impl DeviceOptionsToml {
             n_cpu_moe: self.n_cpu_moe,
             moe_hot_cache_mb: self.moe_hot_cache_mb,
             no_kv_offload: self.no_kv_offload.unwrap_or(false),
+            cpu_ple: self.cpu_ple.unwrap_or(false),
             topology: self.topology.clone(),
             hf_cache: self.hf_cache.clone(),
             max_seq_len: self.max_seq_len.unwrap_or(defaults.max_seq_len),

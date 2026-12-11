@@ -906,12 +906,39 @@ mod tests {
         run_hip_grouped_prefill_lora(DType::BF16, 0.12)
     }
 
+    /// Random `dtype` blocks shaped like `weight`: the i-quants are load-only, nothing quantizes to them.
+    fn random_iq_blocks(weight: &Tensor, dtype: GgmlDType, device: &Device) -> Result<QTensor> {
+        let mut lcg = 0x5eed_u64 + weight.elem_count() as u64 + dtype.type_size() as u64;
+        let len = weight.elem_count() / dtype.block_size() * dtype.type_size();
+        let mut data: Vec<u8> = (0..len)
+            .map(|_| {
+                lcg = lcg
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (lcg >> 56) as u8
+            })
+            .collect();
+        for block in data.chunks_exact_mut(dtype.type_size()) {
+            block[..2].copy_from_slice(&half::f16::from_f32(0.002).to_le_bytes());
+        }
+        let storage = candle_core::quantized::QStorage::from_data(
+            std::borrow::Cow::Owned(data),
+            device,
+            dtype,
+        )?;
+        QTensor::new(storage, weight.shape())
+    }
+
     fn quant_method_with(
         weight: Tensor,
         dtype: GgmlDType,
         device: &Device,
     ) -> Result<Arc<dyn QuantMethod>> {
-        let weight = QTensor::quantize_onto(&weight, dtype, device)?;
+        let weight = if dtype.is_iq() {
+            random_iq_blocks(&weight, dtype, device)?
+        } else {
+            QTensor::quantize_onto(&weight, dtype, device)?
+        };
         Ok(Arc::new(GgufMatMul::new(QuantMethodConfig::Gguf {
             q_weight: Arc::new(weight),
             b: None,
@@ -1137,6 +1164,13 @@ mod tests {
 
     #[cfg(all(feature = "cuda", feature = "rocm"))]
     #[test]
+    fn hip_grouped_prefill_i_quants_match_gather_pipeline() -> Result<()> {
+        run_hip_grouped_prefill_matches_gather(GgmlDType::IQ3XXS, GgmlDType::IQ3S, DType::BF16)?;
+        run_hip_grouped_prefill_matches_gather(GgmlDType::IQ4XS, GgmlDType::IQ4NL, DType::BF16)
+    }
+
+    #[cfg(all(feature = "cuda", feature = "rocm"))]
+    #[test]
     fn hip_grouped_prefill_f32_reduce_matches_gather_pipeline() -> Result<()> {
         run_hip_grouped_prefill_matches_gather(GgmlDType::Q4K, GgmlDType::Q4K, DType::F32)
     }
@@ -1254,6 +1288,13 @@ mod tests {
     #[test]
     fn hip_fused_decode_q4k_q5k_matches_gather_pipeline() -> Result<()> {
         run_hip_fused_decode_matches_gather(GgmlDType::Q4K, GgmlDType::Q5K)
+    }
+
+    #[cfg(all(feature = "cuda", feature = "rocm"))]
+    #[test]
+    fn hip_fused_decode_i_quants_match_gather_pipeline() -> Result<()> {
+        run_hip_fused_decode_matches_gather(GgmlDType::IQ3XXS, GgmlDType::IQ3S)?;
+        run_hip_fused_decode_matches_gather(GgmlDType::IQ4XS, GgmlDType::IQ4NL)
     }
 
     #[cfg(all(feature = "cuda", feature = "rocm"))]

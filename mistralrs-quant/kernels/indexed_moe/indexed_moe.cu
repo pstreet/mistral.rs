@@ -414,6 +414,8 @@ typedef float (*vec_dot_q_cuda_t)(const void *__restrict__ vbq,
                                   const block_q8_1 *__restrict__ bq8_1,
                                   const int &iqs);
 
+#include "../iq_vecdot.cuh"
+
 static __device__ __forceinline__ float
 vec_dot_q4_0_q8_1(const void *__restrict__ vbq,
                   const block_q8_1 *__restrict__ bq8_1, const int &iqs) {
@@ -1011,6 +1013,46 @@ extern "C" __global__ void indexed_moe_forward_q8_0_q8_1(
                                          k_padded, input_dim1);
 }
 
+extern "C" __global__ void indexed_moe_forward_iq3_xxs_q8_1(
+    const void *__restrict__ all_weights, const void *__restrict__ all_inputs,
+    const unsigned int *__restrict__ indices, float *__restrict__ all_outputs,
+    const int n, const int k, const int batch, const int topk,
+    const int k_padded, const int input_dim1) {
+  indexed_moe_forward<QK_K, QI3_XXS, block_iq3_xxs, VDR_IQ3_XXS_Q8_1_MMVQ, vec_dot_iq3_xxs_q8_1>(
+      all_weights, all_inputs, indices, all_outputs, n, k, batch, topk,
+      k_padded, input_dim1);
+}
+
+extern "C" __global__ void indexed_moe_forward_iq3_s_q8_1(
+    const void *__restrict__ all_weights, const void *__restrict__ all_inputs,
+    const unsigned int *__restrict__ indices, float *__restrict__ all_outputs,
+    const int n, const int k, const int batch, const int topk,
+    const int k_padded, const int input_dim1) {
+  indexed_moe_forward<QK_K, QI3_S, block_iq3_s, VDR_IQ3_S_Q8_1_MMVQ, vec_dot_iq3_s_q8_1>(
+      all_weights, all_inputs, indices, all_outputs, n, k, batch, topk,
+      k_padded, input_dim1);
+}
+
+extern "C" __global__ void indexed_moe_forward_iq4_nl_q8_1(
+    const void *__restrict__ all_weights, const void *__restrict__ all_inputs,
+    const unsigned int *__restrict__ indices, float *__restrict__ all_outputs,
+    const int n, const int k, const int batch, const int topk,
+    const int k_padded, const int input_dim1) {
+  indexed_moe_forward<QK4_NL, QI4_NL, block_iq4_nl, VDR_IQ4_NL_Q8_1_MMVQ, vec_dot_iq4_nl_q8_1>(
+      all_weights, all_inputs, indices, all_outputs, n, k, batch, topk,
+      k_padded, input_dim1);
+}
+
+extern "C" __global__ void indexed_moe_forward_iq4_xs_q8_1(
+    const void *__restrict__ all_weights, const void *__restrict__ all_inputs,
+    const unsigned int *__restrict__ indices, float *__restrict__ all_outputs,
+    const int n, const int k, const int batch, const int topk,
+    const int k_padded, const int input_dim1) {
+  indexed_moe_forward<QK_K, QI4_XS, block_iq4_xs, VDR_IQ4_XS_Q8_1_MMVQ, vec_dot_iq4_xs_q8_1>(
+      all_weights, all_inputs, indices, all_outputs, n, k, batch, topk,
+      k_padded, input_dim1);
+}
+
 // ============== C wrapper functions for FFI ==============
 
 extern "C" void launch_quantize_q8_1(const float *x, void *vy, int kx,
@@ -1150,6 +1192,54 @@ extern "C" void launch_indexed_moe_forward_q8_1_q8_1(
   dim3 block(WARP_SIZE, 4, 1);
   cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
   indexed_moe_forward_q8_1_q8_1<<<grid, block, 0, cuda_stream>>>(
+      all_weights, all_inputs, indices, all_outputs, n, k, batch, topk,
+      k_padded, input_dim1);
+}
+
+extern "C" void launch_indexed_moe_forward_iq3_xxs_q8_1(
+    const void *all_weights, const void *all_inputs,
+    const unsigned int *indices, float *all_outputs, int n, int k, int batch,
+    int topk, int k_padded, int input_dim1, void *stream) {
+  dim3 grid(n, batch, topk);
+  dim3 block(WARP_SIZE, 4, 1);
+  cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
+  indexed_moe_forward_iq3_xxs_q8_1<<<grid, block, 0, cuda_stream>>>(
+      all_weights, all_inputs, indices, all_outputs, n, k, batch, topk,
+      k_padded, input_dim1);
+}
+
+extern "C" void launch_indexed_moe_forward_iq3_s_q8_1(
+    const void *all_weights, const void *all_inputs,
+    const unsigned int *indices, float *all_outputs, int n, int k, int batch,
+    int topk, int k_padded, int input_dim1, void *stream) {
+  dim3 grid(n, batch, topk);
+  dim3 block(WARP_SIZE, 4, 1);
+  cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
+  indexed_moe_forward_iq3_s_q8_1<<<grid, block, 0, cuda_stream>>>(
+      all_weights, all_inputs, indices, all_outputs, n, k, batch, topk,
+      k_padded, input_dim1);
+}
+
+extern "C" void launch_indexed_moe_forward_iq4_nl_q8_1(
+    const void *all_weights, const void *all_inputs,
+    const unsigned int *indices, float *all_outputs, int n, int k, int batch,
+    int topk, int k_padded, int input_dim1, void *stream) {
+  dim3 grid(n, batch, topk);
+  dim3 block(WARP_SIZE, 4, 1);
+  cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
+  indexed_moe_forward_iq4_nl_q8_1<<<grid, block, 0, cuda_stream>>>(
+      all_weights, all_inputs, indices, all_outputs, n, k, batch, topk,
+      k_padded, input_dim1);
+}
+
+extern "C" void launch_indexed_moe_forward_iq4_xs_q8_1(
+    const void *all_weights, const void *all_inputs,
+    const unsigned int *indices, float *all_outputs, int n, int k, int batch,
+    int topk, int k_padded, int input_dim1, void *stream) {
+  dim3 grid(n, batch, topk);
+  dim3 block(WARP_SIZE, 4, 1);
+  cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
+  indexed_moe_forward_iq4_xs_q8_1<<<grid, block, 0, cuda_stream>>>(
       all_weights, all_inputs, indices, all_outputs, n, k, batch, topk,
       k_padded, input_dim1);
 }
@@ -1630,6 +1720,10 @@ FUSED_GATE_UP_KERNEL(q5k_q8_1, QK_K, QI5_K, block_q5_K, VDR_Q5_K_Q8_1_MMVQ,
                      vec_dot_q5_K_q8_1)
 FUSED_GATE_UP_KERNEL(q6k_q8_1, QK_K, QI6_K, block_q6_K, VDR_Q6_K_Q8_1_MMVQ,
                      vec_dot_q6_K_q8_1)
+FUSED_GATE_UP_KERNEL(iq3_xxs_q8_1, QK_K, QI3_XXS, block_iq3_xxs, VDR_IQ3_XXS_Q8_1_MMVQ, vec_dot_iq3_xxs_q8_1)
+FUSED_GATE_UP_KERNEL(iq3_s_q8_1, QK_K, QI3_S, block_iq3_s, VDR_IQ3_S_Q8_1_MMVQ, vec_dot_iq3_s_q8_1)
+FUSED_GATE_UP_KERNEL(iq4_nl_q8_1, QK4_NL, QI4_NL, block_iq4_nl, VDR_IQ4_NL_Q8_1_MMVQ, vec_dot_iq4_nl_q8_1)
+FUSED_GATE_UP_KERNEL(iq4_xs_q8_1, QK_K, QI4_XS, block_iq4_xs, VDR_IQ4_XS_Q8_1_MMVQ, vec_dot_iq4_xs_q8_1)
 
 #define LORA_DECODE_KERNELS(suffix, qk_val, qi_val, block_type, vdr_val,       \
                             vd_fn)                                             \
@@ -1679,6 +1773,10 @@ LORA_DECODE_KERNELS(q5k_q8_1, QK_K, QI5_K, block_q5_K, VDR_Q5_K_Q8_1_MMVQ,
                     vec_dot_q5_K_q8_1)
 LORA_DECODE_KERNELS(q6k_q8_1, QK_K, QI6_K, block_q6_K, VDR_Q6_K_Q8_1_MMVQ,
                     vec_dot_q6_K_q8_1)
+LORA_DECODE_KERNELS(iq3_xxs_q8_1, QK_K, QI3_XXS, block_iq3_xxs, VDR_IQ3_XXS_Q8_1_MMVQ, vec_dot_iq3_xxs_q8_1)
+LORA_DECODE_KERNELS(iq3_s_q8_1, QK_K, QI3_S, block_iq3_s, VDR_IQ3_S_Q8_1_MMVQ, vec_dot_iq3_s_q8_1)
+LORA_DECODE_KERNELS(iq4_nl_q8_1, QK4_NL, QI4_NL, block_iq4_nl, VDR_IQ4_NL_Q8_1_MMVQ, vec_dot_iq4_nl_q8_1)
+LORA_DECODE_KERNELS(iq4_xs_q8_1, QK_K, QI4_XS, block_iq4_xs, VDR_IQ4_XS_Q8_1_MMVQ, vec_dot_iq4_xs_q8_1)
 
 // ============== Fused down+aggregate kernel instantiations ==============
 
@@ -1718,6 +1816,10 @@ DOWN_AGGREGATE_KERNEL(q5k_q8_1, QK_K, QI5_K, block_q5_K, VDR_Q5_K_Q8_1_MMVQ,
                       vec_dot_q5_K_q8_1)
 DOWN_AGGREGATE_KERNEL(q6k_q8_1, QK_K, QI6_K, block_q6_K, VDR_Q6_K_Q8_1_MMVQ,
                       vec_dot_q6_K_q8_1)
+DOWN_AGGREGATE_KERNEL(iq3_xxs_q8_1, QK_K, QI3_XXS, block_iq3_xxs, VDR_IQ3_XXS_Q8_1_MMVQ, vec_dot_iq3_xxs_q8_1)
+DOWN_AGGREGATE_KERNEL(iq3_s_q8_1, QK_K, QI3_S, block_iq3_s, VDR_IQ3_S_Q8_1_MMVQ, vec_dot_iq3_s_q8_1)
+DOWN_AGGREGATE_KERNEL(iq4_nl_q8_1, QK4_NL, QI4_NL, block_iq4_nl, VDR_IQ4_NL_Q8_1_MMVQ, vec_dot_iq4_nl_q8_1)
+DOWN_AGGREGATE_KERNEL(iq4_xs_q8_1, QK_K, QI4_XS, block_iq4_xs, VDR_IQ4_XS_Q8_1_MMVQ, vec_dot_iq4_xs_q8_1)
 
 #define DOWN_AGGREGATE_KERNEL_W4_Q5K(suffix)                                   \
   extern "C" __global__ void moe_gemv_down_aggregate_##suffix(                 \
@@ -1764,6 +1866,10 @@ LAUNCH_FUSED_GATE_UP(q3k_q8_1)
 LAUNCH_FUSED_GATE_UP(q4k_q8_1)
 LAUNCH_FUSED_GATE_UP(q5k_q8_1)
 LAUNCH_FUSED_GATE_UP(q6k_q8_1)
+LAUNCH_FUSED_GATE_UP(iq3_xxs_q8_1)
+LAUNCH_FUSED_GATE_UP(iq3_s_q8_1)
+LAUNCH_FUSED_GATE_UP(iq4_nl_q8_1)
+LAUNCH_FUSED_GATE_UP(iq4_xs_q8_1)
 
 #define LAUNCH_LORA_DECODE(suffix)                                             \
   extern "C" int launch_moe_gemv_gate_up_pair_##suffix(                        \
@@ -1814,6 +1920,10 @@ LAUNCH_LORA_DECODE(q3k_q8_1)
 LAUNCH_LORA_DECODE(q4k_q8_1)
 LAUNCH_LORA_DECODE(q5k_q8_1)
 LAUNCH_LORA_DECODE(q6k_q8_1)
+LAUNCH_LORA_DECODE(iq3_xxs_q8_1)
+LAUNCH_LORA_DECODE(iq3_s_q8_1)
+LAUNCH_LORA_DECODE(iq4_nl_q8_1)
+LAUNCH_LORA_DECODE(iq4_xs_q8_1)
 
 // ============== Fused down+aggregate launcher functions ==============
 
@@ -1845,6 +1955,10 @@ LAUNCH_DOWN_AGGREGATE(q3k_q8_1)
 LAUNCH_DOWN_AGGREGATE(q4k_q8_1)
 LAUNCH_DOWN_AGGREGATE(q5k_q8_1)
 LAUNCH_DOWN_AGGREGATE(q6k_q8_1)
+LAUNCH_DOWN_AGGREGATE(iq3_xxs_q8_1)
+LAUNCH_DOWN_AGGREGATE(iq3_s_q8_1)
+LAUNCH_DOWN_AGGREGATE(iq4_nl_q8_1)
+LAUNCH_DOWN_AGGREGATE(iq4_xs_q8_1)
 
 #define LAUNCH_DOWN_AGGREGATE_W4_Q5K(suffix)                                   \
   extern "C" void launch_moe_gemv_down_aggregate_##suffix(                     \

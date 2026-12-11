@@ -41,6 +41,10 @@
 #endif
 #define MMVQ_RDNA3_FEW_WARPS_MAX_COLS_q5_k 0
 #define MMVQ_RDNA3_FEW_WARPS_MAX_COLS_q6_k 0
+#define MMVQ_RDNA3_FEW_WARPS_MAX_COLS_iq3_xxs 0
+#define MMVQ_RDNA3_FEW_WARPS_MAX_COLS_iq3_s 0
+#define MMVQ_RDNA3_FEW_WARPS_MAX_COLS_iq4_nl 0
+#define MMVQ_RDNA3_FEW_WARPS_MAX_COLS_iq4_xs 0
 
 // Matches candle's MATRIX_ROW_PADDING.
 #define MATRIX_ROW_PADDING 512
@@ -476,6 +480,30 @@ vec_dot_q6_K_q8_1_impl_mmvq(const int &vl, const int &vh,
 typedef float (*vec_dot_q_cuda_t)(const void *__restrict__ vbq,
                                   const block_q8_1 *__restrict__ bq8_1,
                                   const int &kbx, const int &iqs);
+
+#include "../iq_vecdot.cuh"
+
+// The MMVQ core passes the block offset separately.
+static __device__ __forceinline__ float
+vec_dot_iq3_xxs_q8_1_kbx(const void *__restrict__ vbq, const block_q8_1 *__restrict__ bq8_1,
+                         const int &kbx, const int &iqs) {
+  return vec_dot_iq3_xxs_q8_1((const block_iq3_xxs *)vbq + kbx, bq8_1, iqs);
+}
+static __device__ __forceinline__ float
+vec_dot_iq3_s_q8_1_kbx(const void *__restrict__ vbq, const block_q8_1 *__restrict__ bq8_1,
+                       const int &kbx, const int &iqs) {
+  return vec_dot_iq3_s_q8_1((const block_iq3_s *)vbq + kbx, bq8_1, iqs);
+}
+static __device__ __forceinline__ float
+vec_dot_iq4_nl_q8_1_kbx(const void *__restrict__ vbq, const block_q8_1 *__restrict__ bq8_1,
+                        const int &kbx, const int &iqs) {
+  return vec_dot_iq4_nl_q8_1((const block_iq4_nl *)vbq + kbx, bq8_1, iqs);
+}
+static __device__ __forceinline__ float
+vec_dot_iq4_xs_q8_1_kbx(const void *__restrict__ vbq, const block_q8_1 *__restrict__ bq8_1,
+                        const int &kbx, const int &iqs) {
+  return vec_dot_iq4_xs_q8_1((const block_iq4_xs *)vbq + kbx, bq8_1, iqs);
+}
 
 static __device__ __forceinline__ float
 vec_dot_q4_0_q8_1(const void *__restrict__ vbq,
@@ -1229,6 +1257,14 @@ MMVQ_PLAIN_BATCH_SET(q5_k, block_q5_K, QK_K, QI5_K, VDR_Q5_K_Q8_1_MMVQ,
                      vec_dot_q5_K_q8_1)
 MMVQ_PLAIN_BATCH_SET(q6_k, block_q6_K, QK_K, QI6_K, VDR_Q6_K_Q8_1_MMVQ,
                      vec_dot_q6_K_q8_1)
+MMVQ_PLAIN_BATCH_SET(iq3_xxs, block_iq3_xxs, QK_K, QI3_XXS, VDR_IQ3_XXS_Q8_1_MMVQ,
+                     vec_dot_iq3_xxs_q8_1_kbx)
+MMVQ_PLAIN_BATCH_SET(iq3_s, block_iq3_s, QK_K, QI3_S, VDR_IQ3_S_Q8_1_MMVQ,
+                     vec_dot_iq3_s_q8_1_kbx)
+MMVQ_PLAIN_BATCH_SET(iq4_nl, block_iq4_nl, QK4_NL, QI4_NL, VDR_IQ4_NL_Q8_1_MMVQ,
+                     vec_dot_iq4_nl_q8_1_kbx)
+MMVQ_PLAIN_BATCH_SET(iq4_xs, block_iq4_xs, QK_K, QI4_XS, VDR_IQ4_XS_Q8_1_MMVQ,
+                     vec_dot_iq4_xs_q8_1_kbx)
 
 #define MMVQ_FUSED_GLU_TYPE_SET(tag, block_q_t, qk_val, qi_val, vdr_val,       \
                                 vec_dot)                                       \
@@ -1259,6 +1295,14 @@ MMVQ_FUSED_GLU_TYPE_SET(q5_k, block_q5_K, QK_K, QI5_K, VDR_Q5_K_Q8_1_MMVQ,
                         vec_dot_q5_K_q8_1)
 MMVQ_FUSED_GLU_TYPE_SET(q6_k, block_q6_K, QK_K, QI6_K, VDR_Q6_K_Q8_1_MMVQ,
                         vec_dot_q6_K_q8_1)
+MMVQ_FUSED_GLU_TYPE_SET(iq3_xxs, block_iq3_xxs, QK_K, QI3_XXS, VDR_IQ3_XXS_Q8_1_MMVQ,
+                        vec_dot_iq3_xxs_q8_1_kbx)
+MMVQ_FUSED_GLU_TYPE_SET(iq3_s, block_iq3_s, QK_K, QI3_S, VDR_IQ3_S_Q8_1_MMVQ,
+                        vec_dot_iq3_s_q8_1_kbx)
+MMVQ_FUSED_GLU_TYPE_SET(iq4_nl, block_iq4_nl, QK4_NL, QI4_NL, VDR_IQ4_NL_Q8_1_MMVQ,
+                        vec_dot_iq4_nl_q8_1_kbx)
+MMVQ_FUSED_GLU_TYPE_SET(iq4_xs, block_iq4_xs, QK_K, QI4_XS, VDR_IQ4_XS_Q8_1_MMVQ,
+                        vec_dot_iq4_xs_q8_1_kbx)
 
 #define MMVQ_FUSED_QKV_TYPE_SET(tag, block_q_t, qk_val, qi_val, vdr_val,       \
                                 vec_dot)                                       \
@@ -1289,6 +1333,14 @@ MMVQ_FUSED_QKV_TYPE_SET(q5_k, block_q5_K, QK_K, QI5_K, VDR_Q5_K_Q8_1_MMVQ,
                         vec_dot_q5_K_q8_1)
 MMVQ_FUSED_QKV_TYPE_SET(q6_k, block_q6_K, QK_K, QI6_K, VDR_Q6_K_Q8_1_MMVQ,
                         vec_dot_q6_K_q8_1)
+MMVQ_FUSED_QKV_TYPE_SET(iq3_xxs, block_iq3_xxs, QK_K, QI3_XXS, VDR_IQ3_XXS_Q8_1_MMVQ,
+                        vec_dot_iq3_xxs_q8_1_kbx)
+MMVQ_FUSED_QKV_TYPE_SET(iq3_s, block_iq3_s, QK_K, QI3_S, VDR_IQ3_S_Q8_1_MMVQ,
+                        vec_dot_iq3_s_q8_1_kbx)
+MMVQ_FUSED_QKV_TYPE_SET(iq4_nl, block_iq4_nl, QK4_NL, QI4_NL, VDR_IQ4_NL_Q8_1_MMVQ,
+                        vec_dot_iq4_nl_q8_1_kbx)
+MMVQ_FUSED_QKV_TYPE_SET(iq4_xs, block_iq4_xs, QK_K, QI4_XS, VDR_IQ4_XS_Q8_1_MMVQ,
+                        vec_dot_iq4_xs_q8_1_kbx)
 
 // Padding-aware BF16/F16/F32 -> Q8_1 quantize kernels.
 
@@ -1725,6 +1777,10 @@ MMVQ_LAUNCHER_PLAIN(q3_k, bf16, __nv_bfloat16)
 MMVQ_LAUNCHER_PLAIN(q4_k, bf16, __nv_bfloat16)
 MMVQ_LAUNCHER_PLAIN(q5_k, bf16, __nv_bfloat16)
 MMVQ_LAUNCHER_PLAIN(q6_k, bf16, __nv_bfloat16)
+MMVQ_LAUNCHER_PLAIN(iq3_xxs, bf16, __nv_bfloat16)
+MMVQ_LAUNCHER_PLAIN(iq3_s, bf16, __nv_bfloat16)
+MMVQ_LAUNCHER_PLAIN(iq4_nl, bf16, __nv_bfloat16)
+MMVQ_LAUNCHER_PLAIN(iq4_xs, bf16, __nv_bfloat16)
 
 MMVQ_LAUNCHER_PLAIN(q4_0, f16, half)
 MMVQ_LAUNCHER_PLAIN(q4_1, f16, half)
@@ -1736,6 +1792,10 @@ MMVQ_LAUNCHER_PLAIN(q3_k, f16, half)
 MMVQ_LAUNCHER_PLAIN(q4_k, f16, half)
 MMVQ_LAUNCHER_PLAIN(q5_k, f16, half)
 MMVQ_LAUNCHER_PLAIN(q6_k, f16, half)
+MMVQ_LAUNCHER_PLAIN(iq3_xxs, f16, half)
+MMVQ_LAUNCHER_PLAIN(iq3_s, f16, half)
+MMVQ_LAUNCHER_PLAIN(iq4_nl, f16, half)
+MMVQ_LAUNCHER_PLAIN(iq4_xs, f16, half)
 
 MMVQ_LAUNCHER_PLAIN(q4_0, f32, float)
 MMVQ_LAUNCHER_PLAIN(q4_1, f32, float)
@@ -1747,6 +1807,10 @@ MMVQ_LAUNCHER_PLAIN(q3_k, f32, float)
 MMVQ_LAUNCHER_PLAIN(q4_k, f32, float)
 MMVQ_LAUNCHER_PLAIN(q5_k, f32, float)
 MMVQ_LAUNCHER_PLAIN(q6_k, f32, float)
+MMVQ_LAUNCHER_PLAIN(iq3_xxs, f32, float)
+MMVQ_LAUNCHER_PLAIN(iq3_s, f32, float)
+MMVQ_LAUNCHER_PLAIN(iq4_nl, f32, float)
+MMVQ_LAUNCHER_PLAIN(iq4_xs, f32, float)
 
 #define MMVQ_LAUNCHER_FUSED_GLU_TYPE_SET(tag)                                  \
   MMVQ_LAUNCHER_FUSED_GLU(tag, bf16, __nv_bfloat16)                            \
@@ -1763,6 +1827,10 @@ MMVQ_LAUNCHER_FUSED_GLU_TYPE_SET(q3_k)
 MMVQ_LAUNCHER_FUSED_GLU_TYPE_SET(q4_k)
 MMVQ_LAUNCHER_FUSED_GLU_TYPE_SET(q5_k)
 MMVQ_LAUNCHER_FUSED_GLU_TYPE_SET(q6_k)
+MMVQ_LAUNCHER_FUSED_GLU_TYPE_SET(iq3_xxs)
+MMVQ_LAUNCHER_FUSED_GLU_TYPE_SET(iq3_s)
+MMVQ_LAUNCHER_FUSED_GLU_TYPE_SET(iq4_nl)
+MMVQ_LAUNCHER_FUSED_GLU_TYPE_SET(iq4_xs)
 
 #define MMVQ_LAUNCHER_FUSED_QKV_TYPE_SET(tag)                                  \
   MMVQ_LAUNCHER_FUSED_QKV(tag, bf16, __nv_bfloat16)                            \
@@ -1779,6 +1847,10 @@ MMVQ_LAUNCHER_FUSED_QKV_TYPE_SET(q3_k)
 MMVQ_LAUNCHER_FUSED_QKV_TYPE_SET(q4_k)
 MMVQ_LAUNCHER_FUSED_QKV_TYPE_SET(q5_k)
 MMVQ_LAUNCHER_FUSED_QKV_TYPE_SET(q6_k)
+MMVQ_LAUNCHER_FUSED_QKV_TYPE_SET(iq3_xxs)
+MMVQ_LAUNCHER_FUSED_QKV_TYPE_SET(iq3_s)
+MMVQ_LAUNCHER_FUSED_QKV_TYPE_SET(iq4_nl)
+MMVQ_LAUNCHER_FUSED_QKV_TYPE_SET(iq4_xs)
 
 // Quantize launchers.
 

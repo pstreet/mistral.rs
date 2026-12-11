@@ -1,5 +1,6 @@
 #![allow(clippy::cast_possible_truncation)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use candle_core::{DType, Device, IndexOp, Result, Tensor, D};
@@ -34,6 +35,18 @@ const PLANNED_RESIDENT_BITS: usize = 4;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 const RESIDENT_COPY_ROWS: usize = 1 << 20;
 
+static CPU_PLE: AtomicBool = AtomicBool::new(false);
+
+/// Keeps the n-gram table in RAM even when it would fit in device memory (`--cpu-ple`), so the
+/// device map gives that VRAM to the layers and the expert hot cache instead.
+pub fn set_cpu_ple(on: bool) {
+    CPU_PLE.store(on, Ordering::Relaxed);
+}
+
+fn cpu_ple() -> bool {
+    CPU_PLE.load(Ordering::Relaxed) || std::env::var("MISTRALRS_CPU_PLE").is_ok_and(|v| v == "1")
+}
+
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 fn resident_bytes(rows: usize, head_dim: usize, bits: usize) -> usize {
     rows * (head_dim * bits / 8 + head_dim / RESIDENT_GROUP * 2)
@@ -42,6 +55,9 @@ fn resident_bytes(rows: usize, head_dim: usize, bits: usize) -> usize {
 /// Device bytes of the resident n-gram table at the precision the device map plans for.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) fn planned_resident_table_bytes(cfg: &TextConfig, ple: &PleConfig) -> usize {
+    if cpu_ple() {
+        return 0;
+    }
     let rows = PleHash::new(cfg, ple, 0).vocab_sizes.iter().sum::<u64>() as usize;
     resident_bytes(rows, ple.head_dim(), PLANNED_RESIDENT_BITS)
 }
@@ -821,7 +837,7 @@ impl PleLayer {
     /// Quantize the n-gram table into device memory if it fits; call once the rest of the model is loaded.
     pub(super) fn make_table_resident(&mut self, device: &Device) -> Result<()> {
         #[cfg(any(feature = "cuda", feature = "rocm"))]
-        if crate::cuda::qwen4_exp::runs_on(device) {
+        if crate::cuda::qwen4_exp::runs_on(device) && !cpu_ple() {
             return self.table.make_resident(device);
         }
         let _ = device;

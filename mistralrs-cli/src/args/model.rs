@@ -744,6 +744,13 @@ pub struct DeviceOptions {
     #[serde(default)]
     pub no_kv_offload: bool,
 
+    /// Keep the Qwen4-Exp PLE n-gram table in RAM (also MISTRALRS_CPU_PLE=1) instead of copying
+    /// it to the GPU when it fits: its VRAM goes to the layers and the expert hot cache, and the
+    /// few rows each step reads are gathered on the host.
+    #[arg(long)]
+    #[serde(default)]
+    pub cpu_ple: bool,
+
     /// Topology YAML file for device mapping
     #[arg(long)]
     pub topology: Option<PathBuf>,

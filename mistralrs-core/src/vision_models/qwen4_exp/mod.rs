@@ -44,6 +44,7 @@ pub(crate) use crate::vision_models::qwen3_vl::Qwen3VLProcessor as Qwen4ExpProce
 pub(crate) use config::Config;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) use ple::planned_resident_table_bytes;
+pub use ple::set_cpu_ple;
 
 /// Hybrid paged config that also budgets for the per-token QSA aux cache beside the KV cache.
 pub(crate) struct Qwen4ExpPagedConfig {

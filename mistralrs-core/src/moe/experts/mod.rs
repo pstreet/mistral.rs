@@ -29,6 +29,12 @@ use std::sync::Arc;
 
 use crate::layers::Activation;
 
+/// VRAM a hot cache leaves free when it is built: past the dedicated memory, WDDM (WSL2) spills
+/// allocations to shared host memory instead of failing them. The prefill and decode buffers
+/// allocated after the cache took 1.6 to 2 GiB on Qwen4-35B-A3B (gfx1102, 16 GiB).
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+const HOT_CACHE_FREE_RESERVE_BYTES: usize = 3 << 30;
+
 pub use config::{prelog_moe_backend, ExpertProj, ExpertProjNames, MoEExpertsConfig};
 #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 pub(crate) use hot_cache::HOT_FORWARDS;
@@ -451,7 +457,7 @@ impl MoEExperts {
 
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn build_hot_cache(&self, xs: &Tensor) -> Option<Arc<hot_cache::HotExpertCache>> {
-        let layer_bytes = self.expert_hot_bytes?;
+        let budget = self.expert_hot_bytes?;
         let gpu_role = {
             #[cfg(feature = "rocm")]
             {
@@ -468,6 +474,18 @@ impl MoEExperts {
         let MoEExpertsBackendImpl::Fast(fast) = &self.backend else {
             return None;
         };
+        let free = crate::MemoryUsage
+            .query(xs.device())
+            .map_or(0, |usage| usage.available());
+        let layer_bytes = budget.min(free.saturating_sub(HOT_CACHE_FREE_RESERVE_BYTES));
+        if layer_bytes < budget {
+            mistralrs_quant::log::once_log_info(format!(
+                "MoE expert hot cache capped by free VRAM: {} of {} MiB for a layer, {} MiB kept free",
+                layer_bytes >> 20,
+                budget >> 20,
+                HOT_CACHE_FREE_RESERVE_BYTES >> 20
+            ));
+        }
         match hot_cache::HotExpertCache::new(
             hot_cache::HotCacheShape {
                 layer_bytes,

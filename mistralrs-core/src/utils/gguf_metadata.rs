@@ -237,9 +237,12 @@ macro_rules! tensor_info_size_in_bytes {
     // An i-quant takes the size of the type it is repacked to on a GPU.
     ($t:expr) => {{
         let dtype = match $t.ggml_dtype {
+            // shortcut: a rocm build assumes its GPU is HIP; a dual build mapping onto an NVIDIA GPU
+            // undercounts repacked i-quants. Pass the device in if dual builds map IQ GGUFs on NVIDIA.
             dtype if dtype.is_iq() => mistralrs_quant::gguf_iq_repack_target(
                 dtype,
                 $t.shape.dims().last().copied().unwrap_or(0),
+                cfg!(feature = "rocm"),
             ),
             dtype => dtype,
         };

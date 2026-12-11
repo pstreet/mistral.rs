@@ -412,6 +412,7 @@ impl HotExpertCache {
                 None => cold_pairs.push(pair as u32),
             }
         }
+        crate::moe::cpu_moe::record_hot_cache_pairs(hot.len(), topk_ids_host.len());
         // No filled slot means nothing to serve from VRAM this step.
         if hot.is_empty() {
             drop(state);

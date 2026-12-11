@@ -147,6 +147,7 @@ fn build_rocm() -> Result<(), String> {
     println!("cargo:rerun-if-env-changed=ROCM_PATH");
     println!("cargo:rerun-if-env-changed=CANDLE_ROCM_ARCH");
     println!("cargo:rerun-if-env-changed=MISTRALRS_ROCM_COMPAT_INCLUDE");
+    println!("cargo:rerun-if-changed={compat}/cuda_runtime.h");
     println!("cargo:rerun-if-changed=kernels/rotary/rotary.cu");
     println!("cargo:rerun-if-changed=kernels/rotary/cuda_compat.h");
 
@@ -182,6 +183,10 @@ fn build_rocm() -> Result<(), String> {
         ("kernels/mmq_gguf/mmq_instance_q5_k.cu", None),
         ("kernels/mmq_gguf/mmq_instance_q6_k.cu", None),
         ("kernels/mmq_gguf/mmq_instance_q8_0.cu", None),
+        ("kernels/mmq_gguf/mmq_instance_iq3_xxs.cu", None),
+        ("kernels/mmq_gguf/mmq_instance_iq3_s.cu", None),
+        ("kernels/mmq_gguf/mmq_instance_iq4_nl.cu", None),
+        ("kernels/mmq_gguf/mmq_instance_iq4_xs.cu", None),
         // FP8 dequant/quant + blockwise GEMM; portable FMA routes, no tensor-core PTX.
         ("kernels/scalar_fp8/scalar_fp8.cu", None),
         ("kernels/vector_fp8/vector_fp8.cu", None),
@@ -242,6 +247,8 @@ fn build_rocm() -> Result<(), String> {
     ] {
         println!("cargo:rerun-if-changed=kernels/mmq_gguf/{h}");
     }
+    println!("cargo:rerun-if-changed=kernels/iq_tables.cuh");
+    println!("cargo:rerun-if-changed=kernels/iq_vecdot.cuh");
 
     let lib = build_dir.join("libmistralrsquant.a");
     if lib.exists() {
@@ -462,6 +469,8 @@ fn build_cuda_moe_companion() -> Result<(), String> {
     ] {
         println!("cargo:rerun-if-changed=kernels/mmq_gguf/{h}");
     }
+    println!("cargo:rerun-if-changed=kernels/iq_tables.cuh");
+    println!("cargo:rerun-if-changed=kernels/iq_vecdot.cuh");
 
     let build_dir = out_dir.join("cuda_companion");
     std::fs::create_dir_all(&build_dir).map_err(|e| e.to_string())?;

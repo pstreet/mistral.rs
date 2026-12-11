@@ -1093,6 +1093,9 @@ pub(crate) async fn apply_quant_resolution(
     if device.no_kv_offload {
         mistralrs_core::set_no_kv_offload(true);
     }
+    if device.cpu_ple {
+        mistralrs_core::set_cpu_ple(true);
+    }
     if let Some(format) = model_format_mut(model_type) {
         format.normalize()?;
     }

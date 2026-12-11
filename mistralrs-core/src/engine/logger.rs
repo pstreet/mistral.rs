@@ -167,6 +167,10 @@ impl IntervalLogger {
                         } else {
                             String::new()
                         };
+                    let moe_cache_info = crate::moe::take_hot_cache_hitrate()
+                        .map_or(String::new(), |rate| {
+                            format!(", MoE cache hitrate {:.1}%", 100. * rate)
+                        });
                     let spec_info = if spec_draft_tokens > 0 {
                         // vLLM-style rates: accept rate over proposed draft tokens,
                         // mean acceptance length includes the bonus token.
@@ -189,7 +193,7 @@ impl IntervalLogger {
                     let cumulative_prefill = t_cumulative_prefill_tokens.load(Ordering::Relaxed);
                     let cumulative_decode = t_cumulative_decode_tokens.load(Ordering::Relaxed);
                     info!(
-                        "{model_label} Throughput (T/s) {:.2} (prefill {:.2}, decode {:.2}), cumulative prefill {cumulative_prefill}, decode {cumulative_decode}, Prefix cache hitrate {:.2}%{enc_cache_info}{spec_info}, {num_running} running, {num_waiting} waiting",
+                        "{model_label} Throughput (T/s) {:.2} (prefill {:.2}, decode {:.2}), cumulative prefill {cumulative_prefill}, decode {cumulative_decode}, Prefix cache hitrate {:.2}%{enc_cache_info}{moe_cache_info}{spec_info}, {num_running} running, {num_waiting} waiting",
                         tokens_processed as f64 / elapsed_secs,
                         prefill_tokens_processed as f64 / elapsed_secs,
                         decode_tokens_processed as f64 / elapsed_secs,

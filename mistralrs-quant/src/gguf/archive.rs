@@ -796,7 +796,12 @@ pub(super) fn qtensor_from_gguf_data(
         bytemuck::cast_slice_mut::<u128, u8>(&mut aligned)[..data.len()].copy_from_slice(data);
         &bytemuck::cast_slice::<u128, u8>(&aligned)[..data.len()]
     };
-    if dtype.is_iq() && !device.is_cpu() {
+    let row_len = dims.last().copied().unwrap_or(0);
+    let native = super::iq_repack::gpu_serves_i_quants(device);
+    if dtype.is_iq()
+        && !device.is_cpu()
+        && super::iq_repack::repack_target(dtype, row_len, native) != dtype
+    {
         return super::iq_repack::repack(dtype, data, dims, device);
     }
     QTensor::new(qstorage_from_data(data, device, dtype)?, dims)

@@ -1,7 +1,8 @@
-//! The GGUF i-quants (IQ1_S to IQ4_XS) have no GPU kernels. A tensor bound for a GPU is
-//! dequantized on the CPU and requantized to a type the MMVQ/MMQ kernels and the BF16 prefill
-//! path already serve: Q4_K for the 4-bit ones, Q8_0 for the lower-bit ones (a 4-bit grid
-//! would add more error than they carry). CPU tensors keep their native blocks.
+//! IQ3_XXS, IQ3_S, IQ4_NL and IQ4_XS keep their blocks on HIP devices, whose MMVQ, MMQ and MoE
+//! kernels serve them. Any other i-quant bound for a GPU (all of them on CUDA, whose decode path
+//! dequantizes) is dequantized on the CPU and requantized to a type the kernels and the dequant
+//! paths serve: Q4_K for the 4-bit ones, Q8_0 for the lower-bit ones (a 4-bit grid would add more
+//! error than they carry). CPU tensors keep their native blocks.
 
 use std::borrow::Cow;
 
@@ -19,9 +20,24 @@ use super::archive::qtensor_from_gguf_data;
 /// Blocks per rayon task.
 const CHUNK_BLOCKS: usize = 4096;
 
-/// The type an i-quant tensor with rows of `row_len` elements is repacked to.
-pub fn repack_target(dtype: GgmlDType, row_len: usize) -> GgmlDType {
+/// Whether `device` runs IQ3_XXS, IQ3_S, IQ4_NL and IQ4_XS blocks as they are.
+pub fn gpu_serves_i_quants(device: &Device) -> bool {
+    #[cfg(feature = "rocm")]
+    return device.is_hip();
+    #[cfg(not(feature = "rocm"))]
+    {
+        let _ = device;
+        false
+    }
+}
+
+/// The type an i-quant tensor with rows of `row_len` elements is stored as on a GPU, `native` when
+/// that GPU serves the i-quants with kernels (`gpu_serves_i_quants`).
+pub fn repack_target(dtype: GgmlDType, row_len: usize, native: bool) -> GgmlDType {
     match dtype {
+        GgmlDType::IQ3XXS | GgmlDType::IQ3S | GgmlDType::IQ4NL | GgmlDType::IQ4XS if native => {
+            dtype
+        }
         GgmlDType::IQ4XS => GgmlDType::Q4K,
         GgmlDType::IQ4NL if row_len.is_multiple_of(256) => GgmlDType::Q4K,
         _ => GgmlDType::Q8_0,
@@ -35,7 +51,7 @@ pub(super) fn repack(
     dims: Vec<usize>,
     device: &Device,
 ) -> Result<QTensor> {
-    let target = repack_target(dtype, dims.last().copied().unwrap_or(0));
+    let target = repack_target(dtype, dims.last().copied().unwrap_or(0), false);
     crate::log::once_log_info(format!(
         "GGUF {dtype:?} tensors have no GPU kernels: repacking them to {target:?}."
     ));
@@ -119,9 +135,9 @@ mod tests {
         Tensor::from_vec(values, (m, COLS), &Device::Cpu)
     }
 
-    /// Relative L2 error of the repacked GPU matmul against an F64 matmul of the exact
-    /// i-quant weights, for `m` activation rows.
-    fn repacked_matmul_error(dtype: GgmlDType, m: usize) -> Result<f64> {
+    /// Relative L2 error of the device matmul (repacked or native) against an F64 matmul of the
+    /// exact i-quant weights, for `m` activation rows.
+    fn device_matmul_error(dtype: GgmlDType, m: usize) -> Result<f64> {
         let data = random_iq(dtype);
         let exact = qtensor_from_gguf_data(dtype, &data, vec![ROWS, COLS], &Device::Cpu)?;
         assert_eq!(
@@ -134,8 +150,12 @@ mod tests {
         let reference = x.to_dtype(DType::F64)?.matmul(&w64.t()?)?;
 
         let dev = device()?;
-        let packed = repack(dtype, &data, vec![ROWS, COLS], &dev)?;
-        assert_eq!(packed.dtype(), repack_target(dtype, COLS));
+        let packed = qtensor_from_gguf_data(dtype, &data, vec![ROWS, COLS], &dev)?;
+        let stored = match dev.is_cpu() {
+            true => dtype,
+            false => repack_target(dtype, COLS, gpu_serves_i_quants(&dev)),
+        };
+        assert_eq!(packed.dtype(), stored);
         let got = GgufMatMul::from_qtensor(packed, None)
             .forward(&x.to_device(&dev)?)?
             .to_device(&Device::Cpu)?
@@ -149,13 +169,20 @@ mod tests {
         Ok(err / norm)
     }
 
+    /// M=1 runs the MMVQ kernels on a GPU, M=32 the MMQ ones; on the CPU both take `vec_dot`.
     #[test]
-    fn iq4_xs_repacked_to_q4k_matches_f64_reference() -> Result<()> {
-        for m in [1, 32] {
-            let err = repacked_matmul_error(GgmlDType::IQ4XS, m)?;
-            // Measured 6.2% on these random blocks, whose sub-block scales jump far more
-            // than a real model's: the second 4-bit rounding roughly doubles IQ4_XS's own error.
-            assert!(err < 0.08, "IQ4_XS M={m}: relative error {err}");
+    fn native_i_quants_match_f64_reference() -> Result<()> {
+        for dtype in [
+            GgmlDType::IQ3XXS,
+            GgmlDType::IQ3S,
+            GgmlDType::IQ4NL,
+            GgmlDType::IQ4XS,
+        ] {
+            for m in [1, 32] {
+                let err = device_matmul_error(dtype, m)?;
+                // Only the Q8 rounding of the activations is left.
+                assert!(err < 0.02, "{dtype:?} M={m}: relative error {err}");
+            }
         }
         Ok(())
     }
@@ -163,17 +190,25 @@ mod tests {
     #[test]
     fn iq2_xs_repacked_to_q8_0_matches_f64_reference() -> Result<()> {
         for m in [1, 32] {
-            let err = repacked_matmul_error(GgmlDType::IQ2XS, m)?;
+            let err = device_matmul_error(GgmlDType::IQ2XS, m)?;
             assert!(err < 0.02, "IQ2_XS M={m}: relative error {err}");
         }
         Ok(())
     }
 
     #[test]
-    fn i_quants_repack_to_kernel_types() {
-        assert_eq!(repack_target(GgmlDType::IQ4XS, 4096), GgmlDType::Q4K);
-        assert_eq!(repack_target(GgmlDType::IQ4NL, 4096), GgmlDType::Q4K);
-        assert_eq!(repack_target(GgmlDType::IQ4NL, 96), GgmlDType::Q8_0);
+    fn only_i_quants_without_kernels_are_repacked() {
+        for dtype in [
+            GgmlDType::IQ3XXS,
+            GgmlDType::IQ3S,
+            GgmlDType::IQ4NL,
+            GgmlDType::IQ4XS,
+        ] {
+            assert_eq!(repack_target(dtype, 4096, true), dtype);
+        }
+        assert_eq!(repack_target(GgmlDType::IQ4XS, 4096, false), GgmlDType::Q4K);
+        assert_eq!(repack_target(GgmlDType::IQ4NL, 4096, false), GgmlDType::Q4K);
+        assert_eq!(repack_target(GgmlDType::IQ4NL, 96, false), GgmlDType::Q8_0);
         for dtype in [
             GgmlDType::IQ2XXS,
             GgmlDType::IQ2XS,
@@ -183,7 +218,10 @@ mod tests {
             GgmlDType::IQ1S,
             GgmlDType::IQ1M,
         ] {
-            assert_eq!(repack_target(dtype, 4096), GgmlDType::Q8_0);
+            assert_eq!(repack_target(dtype, 4096, false), GgmlDType::Q8_0);
+        }
+        for dtype in [GgmlDType::IQ2XXS, GgmlDType::IQ1S] {
+            assert_eq!(repack_target(dtype, 4096, true), GgmlDType::Q8_0);
         }
     }
 }
