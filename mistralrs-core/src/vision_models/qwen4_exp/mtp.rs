@@ -198,8 +198,8 @@ impl Qwen4ExpMtpHead {
                 Vec::new(),
             ),
         };
-        #[cfg(feature = "cuda")]
-        let layout = if !res.device().is_cuda() {
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        let layout = if !crate::cuda::qwen4_exp::runs_on(res.device()) {
             None
         } else if attention.chunk_ranges.is_some() {
             Some(crate::cuda::qwen4_exp::TokenLayout::from_host(
@@ -213,12 +213,12 @@ impl Qwen4ExpMtpHead {
                 n_tokens, 1,
             ))
         };
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(any(feature = "cuda", feature = "rocm")))]
         let _ = (spans, kv_lens, n_tokens);
         let step = QsaStep {
             mode,
             positions: &[],
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
             layout: layout.as_ref(),
         };
 

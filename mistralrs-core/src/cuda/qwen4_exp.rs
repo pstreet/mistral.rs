@@ -1,9 +1,19 @@
-//! Launch wrappers for the Qwen4-Exp CUDA kernels in `qwen4_exp.cu`.
+//! Launch wrappers for the Qwen4-Exp kernels in `qwen4_exp.cu` (nvcc for CUDA, hipcc for ROCm).
 #![allow(clippy::cast_possible_truncation)]
 
-use candle_core::{
-    cuda_backend::cudarc::driver::DevicePtr, DType, Device, Result, Storage, Tensor,
-};
+#[cfg(feature = "cuda")]
+use candle_core::cuda_backend::cudarc::driver::DevicePtr;
+#[cfg(not(feature = "cuda"))]
+use candle_core::hip_backend::cudarc::driver::DevicePtr;
+use candle_core::{DType, Device, Result, Storage, Tensor};
+
+/// Whether `device` runs these kernels: the CUDA device, or the HIP one in ROCm-only builds.
+pub(crate) fn runs_on(device: &Device) -> bool {
+    #[cfg(feature = "cuda")]
+    return device.is_cuda();
+    #[cfg(not(feature = "cuda"))]
+    device.is_hip()
+}
 
 pub(crate) const PLE_MAX_NGRAM: usize = 8;
 pub(crate) const PLE_MAX_HEADS: usize = 64;
@@ -51,8 +61,8 @@ mod ffi {
     use super::{Q4Paged, Q4PleHashParams, Q4Tokens};
     use core::ffi::c_void;
 
-    extern "C" {
-        pub(super) fn qwen4_hc_norm(
+    crate::kernel_decl::declare_kernel! {
+        qwen4_hc_norm(
             x: *const c_void,
             weight: *const f32,
             out: *mut c_void,
@@ -63,7 +73,7 @@ mod ffi {
             dtype: i32,
             stream: i64,
         );
-        pub(super) fn qwen4_hc_mix(
+        qwen4_hc_mix(
             xn: *const c_void,
             gate: *const c_void,
             out: *mut c_void,
@@ -73,7 +83,7 @@ mod ffi {
             dtype: i32,
             stream: i64,
         );
-        pub(super) fn qwen4_hc_combine(
+        qwen4_hc_combine(
             res: *const c_void,
             block_out: *const c_void,
             inject: *const c_void,
@@ -87,7 +97,7 @@ mod ffi {
             dtype: i32,
             stream: i64,
         );
-        pub(super) fn qwen4_ple_hash(
+        qwen4_ple_hash(
             tokens: *const u32,
             layout: Q4Tokens,
             hist_pool: *const f32,
@@ -97,7 +107,7 @@ mod ffi {
             rows_out: *mut i64,
             stream: i64,
         );
-        pub(super) fn qwen4_ple_hist_update(
+        qwen4_ple_hist_update(
             tokens: *const u32,
             layout: Q4Tokens,
             hist_pool: *mut f32,
@@ -105,7 +115,7 @@ mod ffi {
             hist_len: i32,
             stream: i64,
         );
-        pub(super) fn qwen4_ple_gather(
+        qwen4_ple_gather(
             rows: *const i64,
             n_lookups: i32,
             shard_ptrs: *const u64,
@@ -115,7 +125,7 @@ mod ffi {
             out: *mut c_void,
             stream: i64,
         );
-        pub(super) fn qwen4_ple_gather_quant(
+        qwen4_ple_gather_quant(
             rows: *const i64,
             n_lookups: i32,
             data: *const u8,
@@ -126,7 +136,7 @@ mod ffi {
             stream: i64,
         );
         #[cfg(feature = "cutile")]
-        pub(super) fn qwen4_qsa_topk(
+        qwen4_qsa_topk(
             scores: *const f32,
             score_stride: i32,
             layout: Q4Tokens,
@@ -137,7 +147,7 @@ mod ffi {
             n_selected: *mut i32,
             stream: i64,
         );
-        pub(super) fn qwen4_ple_gate(
+        qwen4_ple_gate(
             key: *const c_void,
             hidden_states: *const c_void,
             value: *const c_void,
@@ -153,7 +163,7 @@ mod ffi {
             dtype: i32,
             stream: i64,
         );
-        pub(super) fn qwen4_ple_conv(
+        qwen4_ple_conv(
             normed: *const c_void,
             gated: *const c_void,
             residual: *const c_void,
@@ -169,7 +179,7 @@ mod ffi {
             dtype: i32,
             stream: i64,
         );
-        pub(super) fn qwen4_qsa_aux_write(
+        qwen4_qsa_aux_write(
             raw_key: *const c_void,
             cos: *const c_void,
             sin: *const c_void,
@@ -182,7 +192,7 @@ mod ffi {
             dtype: i32,
             stream: i64,
         );
-        pub(super) fn qwen4_qsa_finalize(
+        qwen4_qsa_finalize(
             aux: *const c_void,
             block_keys: *mut c_void,
             layout: Q4Tokens,
@@ -195,7 +205,7 @@ mod ffi {
             dtype: i32,
             stream: i64,
         );
-        pub(super) fn qwen4_qsa_select(
+        qwen4_qsa_select(
             q: *const c_void,
             block_keys: *const c_void,
             layout: Q4Tokens,
@@ -211,7 +221,7 @@ mod ffi {
             dtype: i32,
             stream: i64,
         );
-        pub(super) fn qwen4_qsa_attention(
+        qwen4_qsa_attention(
             q: *const c_void,
             k_cache: *const c_void,
             v_cache: *const c_void,
@@ -239,8 +249,15 @@ mod ffi {
 /// Device address of a tensor's first element. The tensor must stay alive while it is used.
 pub(crate) fn dev_ptr(t: &Tensor) -> Result<u64> {
     let (storage, layout) = t.storage_and_layout();
-    let Storage::Cuda(storage) = &*storage else {
+    #[cfg(feature = "cuda")]
+    let Storage::Cuda(storage) = &*storage
+    else {
         candle_core::bail!("expected a CUDA tensor");
+    };
+    #[cfg(not(feature = "cuda"))]
+    let Storage::Hip(storage) = &*storage
+    else {
+        candle_core::bail!("expected a HIP tensor");
     };
     macro_rules! ptr {
         ($ty:ty) => {{
@@ -269,7 +286,19 @@ fn opt_ptr(t: Option<&Tensor>) -> Result<u64> {
 }
 
 fn stream(device: &Device) -> Result<i64> {
-    Ok(device.as_cuda_device()?.cuda_stream().cu_stream() as i64)
+    #[cfg(feature = "cuda")]
+    return Ok(device.as_cuda_device()?.cuda_stream().cu_stream() as i64);
+    #[cfg(not(feature = "cuda"))]
+    Ok(device.as_hip_device()?.cuda_stream().cu_stream() as i64)
+}
+
+/// The device the kernel tests run on.
+#[cfg(test)]
+pub(crate) fn test_device() -> Result<Device> {
+    #[cfg(feature = "cuda")]
+    return Device::new_cuda(0);
+    #[cfg(not(feature = "cuda"))]
+    Device::new_hip(0)
 }
 
 fn dtype_code(dtype: DType) -> Result<i32> {
@@ -1022,9 +1051,9 @@ mod tests {
     const REPLACED_TOKENS: usize = 2;
 
     #[test]
-    #[ignore = "requires a CUDA device"]
+    #[cfg_attr(not(feature = "rocm"), ignore = "requires a CUDA device")]
     fn qsa_reopened_block_matches_fresh_prefill() -> Result<()> {
-        let device = Device::new_cuda(0)?;
+        let device = test_device()?;
         let dtype = DType::BF16;
         let aux_dim = QSA_HEAD_DIM + 2 * HALF_ROT;
         let head_dim = u32::try_from(QSA_HEAD_DIM).unwrap();
@@ -1097,6 +1126,136 @@ mod tests {
             keys.to_dtype(DType::F32)?.to_vec2::<f32>()?,
             fresh_keys.to_dtype(DType::F32)?.to_vec2::<f32>()?
         );
+        Ok(())
+    }
+
+    /// Causal attention of `q: [t, q_heads, d]` over `k`, `v: [t, kv_heads, d]` in F32 on the CPU.
+    fn causal_attention(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64) -> Result<Tensor> {
+        let (tokens, q_heads, _) = q.dims3()?;
+        let group = q_heads / k.dim(1)?;
+        let (q, k, v) = (
+            q.to_dtype(DType::F32)?.to_device(&Device::Cpu)?,
+            k.to_dtype(DType::F32)?.to_device(&Device::Cpu)?,
+            v.to_dtype(DType::F32)?.to_device(&Device::Cpu)?,
+        );
+        let mut rows = Vec::with_capacity(tokens * q_heads);
+        for t in 0..tokens {
+            for h in 0..q_heads {
+                let keys = k.narrow(0, 0, t + 1)?.narrow(1, h / group, 1)?.squeeze(1)?;
+                let values = v.narrow(0, 0, t + 1)?.narrow(1, h / group, 1)?.squeeze(1)?;
+                let query = q.narrow(0, t, 1)?.narrow(1, h, 1)?.squeeze(1)?;
+                let scores = (query.matmul(&keys.t()?)? * scale)?;
+                let probs = candle_nn::ops::softmax_last_dim(&scores)?;
+                rows.push(probs.matmul(&values)?);
+            }
+        }
+        Tensor::cat(&rows, 0)?.reshape(q.dims())
+    }
+
+    /// Sparse attention whose selection holds every full block before each query, plus its
+    /// partial tail block, attends to the whole causal prefix: the dense attention, for a KV cache
+    /// in the token-major (FlashInfer HND) and in the standard paged layout.
+    #[test]
+    #[cfg_attr(not(feature = "rocm"), ignore = "requires a CUDA device")]
+    fn qsa_attention_over_every_block_matches_dense_attention() -> Result<()> {
+        const KV_HEADS: usize = 2;
+        const Q_HEADS: usize = 4;
+        const SEQ: usize = 3 * BLOCK_SIZE + 2;
+        let blocks = SEQ.div_ceil(BLOCK_SIZE);
+        let device = test_device()?;
+        let dtype = DType::BF16;
+        let q = Tensor::randn(0f32, 1.0, (SEQ, Q_HEADS, ATTN_HEAD_DIM), &Device::Cpu)?
+            .to_dtype(dtype)?;
+        let k = Tensor::randn(0f32, 1.0, (SEQ, KV_HEADS, ATTN_HEAD_DIM), &Device::Cpu)?
+            .to_dtype(dtype)?;
+        let v = Tensor::randn(0f32, 1.0, (SEQ, KV_HEADS, ATTN_HEAD_DIM), &Device::Cpu)?
+            .to_dtype(dtype)?;
+        let scale = 1.0 / (ATTN_HEAD_DIM as f64).sqrt();
+        let reference = causal_attention(&q, &k, &v, scale)?;
+
+        // Token p sits in slot p: block p / BLOCK_SIZE, offset p % BLOCK_SIZE.
+        let padded = |t: &Tensor| -> Result<Tensor> {
+            Tensor::cat(
+                &[
+                    t.clone(),
+                    Tensor::zeros(
+                        (blocks * BLOCK_SIZE - SEQ, KV_HEADS, ATTN_HEAD_DIM),
+                        dtype,
+                        &Device::Cpu,
+                    )?,
+                ],
+                0,
+            )?
+            .reshape((blocks, BLOCK_SIZE, KV_HEADS, ATTN_HEAD_DIM))
+        };
+        let (k_blocks, v_blocks) = (padded(&k)?, padded(&v)?);
+        // [blocks, kv_heads, block_size, head_dim]
+        let hnd = |t: &Tensor| t.permute((0, 2, 1, 3))?.contiguous()?.to_device(&device);
+        // key [blocks, kv_heads, head_dim / 8, block_size, 8], value [blocks, kv_heads, head_dim, block_size]
+        let x = 8;
+        let standard_k = k_blocks
+            .reshape((blocks, BLOCK_SIZE, KV_HEADS, ATTN_HEAD_DIM / x, x))?
+            .permute((0, 2, 3, 1, 4))?
+            .contiguous()?
+            .to_device(&device)?;
+        let standard_v = v_blocks
+            .permute((0, 2, 3, 1))?
+            .contiguous()?
+            .to_device(&device)?;
+
+        let topk = blocks;
+        let mut selected = vec![0i32; SEQ * topk];
+        let mut n_selected = vec![0i32; SEQ];
+        for pos in 0..SEQ {
+            let full = (pos + 1) / RATIO;
+            n_selected[pos] = full as i32;
+            for (slot, block) in (0..full).enumerate() {
+                selected[pos * topk + slot] = block as i32;
+            }
+        }
+        let selected = Tensor::from_vec(selected, (SEQ, topk), &device)?;
+        let n_selected = Tensor::from_vec(n_selected, SEQ, &device)?;
+        let tables = Tensor::from_vec((0..blocks as u32).collect(), (1, blocks), &device)?;
+        let kv_lens = Tensor::new(&[SEQ as u32], &device)?;
+        let paged = PagedView {
+            block_tables: &tables,
+            kv_lens: &kv_lens,
+            block_size: BLOCK_SIZE,
+        };
+        let layout = TokenLayout::from_host(&[(0, SEQ)], &[SEQ], SEQ, &device)?;
+        let shape = QsaShape {
+            ratio: RATIO,
+            topk,
+            half_rot: HALF_ROT,
+            n_index_heads: 1,
+        };
+        let q = q.to_device(&device)?;
+        for (name, key_cache, value_cache) in [
+            ("token-major", hnd(&k_blocks)?, hnd(&v_blocks)?),
+            ("standard", standard_k, standard_v),
+        ] {
+            let out = qsa_attention(QsaAttentionArgs {
+                q: &q,
+                key_cache: &key_cache,
+                value_cache: &value_cache,
+                layout: &layout,
+                paged: &paged,
+                selected: &selected,
+                n_selected: &n_selected,
+                shape: &shape,
+                n_kv_heads: KV_HEADS,
+                scale: scale as f32,
+            })?;
+            let diff = (out.to_dtype(DType::F32)?.to_device(&Device::Cpu)? - &reference)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            println!("QSA attention, {name} KV cache: max_abs_diff {diff:e}");
+            assert!(
+                diff < 2e-2,
+                "{name} KV cache: QSA attention differs by {diff}"
+            );
+        }
         Ok(())
     }
 }

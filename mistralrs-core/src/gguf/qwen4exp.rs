@@ -7,7 +7,7 @@ use super::{
     normal_bindings::bind_slices,
     qwen_multimodal_bindings::{
         bind, bind_experts, bind_gdn, bind_qwen3_vision, bind_shared_expert, metadata_bool_indices,
-        metadata_usize, read_gdn_metadata, TensorInventory, DEEPSTACK_LAYERS,
+        metadata_usize, read_gdn_metadata, GdnMetadata, TensorInventory, DEEPSTACK_LAYERS,
     },
 };
 use crate::gdn::GDN_V_HEAD_LAYOUT_CONFIG_KEY;
@@ -125,54 +125,22 @@ pub(crate) fn build_qwen4exp_bindings(archive: &GgufArchive) -> Result<GgufBindi
         format!("{mixer}.input_mix_weight_up.weight"),
         "output_hc_up.weight",
     );
-    for layer in 0..decoder_layers(archive)? {
-        let native = format!("{NATIVE_ROOT}.layers.{layer}");
-        let source = format!("blk.{layer}");
-        for (target, role) in LAYER_TENSORS {
-            bind(
-                &inventory,
-                &mut bindings,
-                format!("{native}.{target}"),
-                format!("{source}.{role}"),
-            );
-        }
-        for (target, role) in SHIFTED_NORMS {
-            bind_shifted_norm(
-                &inventory,
-                &mut bindings,
-                format!("{native}.{target}"),
-                format!("{source}.{role}"),
-            );
-        }
-        let q = format!("{source}.indexer.q_proj.weight");
-        let k = format!("{source}.indexer.k_proj.weight");
-        if inventory.contains(&q) && inventory.contains(&k) {
-            bindings.insert(
-                format!("{native}.self_attn.indexer.index_qk_proj.weight"),
-                GgufTensorBinding::concat(
-                    vec![GgufTensorBinding::tensor(q), GgufTensorBinding::tensor(k)],
-                    0,
-                ),
-            );
-        }
-        let conv = format!("{source}.ple_conv1d.weight");
-        if inventory.contains(&conv) {
-            let &[channels, kernel] = inventory.shape(&conv)? else {
-                bail!("Qwen4-Exp PLE convolution `{conv}` must be rank 2");
-            };
-            bindings.insert(
-                format!("{native}.ple.conv1d.weight"),
-                GgufTensorBinding::tensor(&conv).reshape(vec![channels, 1, kernel]),
-            );
-        }
-        if inventory.contains(&format!("{source}.attn_qkv.weight"))
-            || inventory.contains(&format!("{source}.attn_qkv_gate.weight"))
-        {
-            bind_gdn(&inventory, &native, &source, gdn, &mut bindings)?;
-        }
-        bind_merged_projections(archive, &inventory, &native, &source, &mut bindings)?;
-        bind_experts(&inventory, &native, &source, &mut bindings);
-        bind_shared_expert(&inventory, &native, &source, &mut bindings)?;
+    let sources = LayerSources {
+        archive,
+        inventory: &inventory,
+        gdn,
+    };
+    let layers = decoder_layers(archive)?;
+    for layer in 0..layers {
+        bind_layer(
+            sources,
+            &format!("{NATIVE_ROOT}.layers.{layer}"),
+            &format!("blk.{layer}"),
+            &mut bindings,
+        )?;
+    }
+    if mtp_layers(archive)? > 0 {
+        bind_mtp(sources, layers, &mut bindings)?;
     }
     if has_projector(archive) {
         match archive.metadata_value(PROJECTOR_TYPE) {
@@ -185,6 +153,120 @@ pub(crate) fn build_qwen4exp_bindings(archive: &GgufArchive) -> Result<GgufBindi
         bind_qwen3_vision(&inventory, deepstack.as_deref(), &mut bindings)?;
     }
     Ok(bindings)
+}
+
+/// What binding a decoder layer reads besides its native and GGUF names.
+#[derive(Clone, Copy)]
+struct LayerSources<'a> {
+    archive: &'a GgufArchive,
+    inventory: &'a TensorInventory,
+    gdn: GdnMetadata,
+}
+
+/// The tensors of decoder block `source` (`blk.{n}`) under the native layer prefix `native`.
+fn bind_layer(
+    sources: LayerSources<'_>,
+    native: &str,
+    source: &str,
+    bindings: &mut GgufBindingMap,
+) -> Result<()> {
+    let inventory = sources.inventory;
+    for (target, role) in LAYER_TENSORS {
+        bind(
+            inventory,
+            bindings,
+            format!("{native}.{target}"),
+            format!("{source}.{role}"),
+        );
+    }
+    for (target, role) in SHIFTED_NORMS {
+        bind_shifted_norm(
+            inventory,
+            bindings,
+            format!("{native}.{target}"),
+            format!("{source}.{role}"),
+        );
+    }
+    let q = format!("{source}.indexer.q_proj.weight");
+    let k = format!("{source}.indexer.k_proj.weight");
+    if inventory.contains(&q) && inventory.contains(&k) {
+        bindings.insert(
+            format!("{native}.self_attn.indexer.index_qk_proj.weight"),
+            GgufTensorBinding::concat(
+                vec![GgufTensorBinding::tensor(q), GgufTensorBinding::tensor(k)],
+                0,
+            ),
+        );
+    }
+    let conv = format!("{source}.ple_conv1d.weight");
+    if inventory.contains(&conv) {
+        let &[channels, kernel] = inventory.shape(&conv)? else {
+            bail!("Qwen4-Exp PLE convolution `{conv}` must be rank 2");
+        };
+        bindings.insert(
+            format!("{native}.ple.conv1d.weight"),
+            GgufTensorBinding::tensor(&conv).reshape(vec![channels, 1, kernel]),
+        );
+    }
+    if inventory.contains(&format!("{source}.attn_qkv.weight"))
+        || inventory.contains(&format!("{source}.attn_qkv_gate.weight"))
+    {
+        bind_gdn(inventory, native, source, sources.gdn, bindings)?;
+    }
+    bind_merged_projections(sources.archive, inventory, native, source, bindings)?;
+    bind_experts(inventory, native, source, bindings);
+    bind_shared_expert(inventory, native, source, bindings)
+}
+
+/// The MTP block `blk.{layer}`, right after the decoder layers, under the native `mtp.*` names:
+/// its decoder tensors as `mtp.layers.0` and its `nextn.*` head as the norms, projections and
+/// mixer around that layer. `nextn.eh_proj` is `fc_embedding` and `fc_hidden` side by side along
+/// their input, embedding first, as llama.cpp's `eh` (embedding, hidden) order has it.
+fn bind_mtp(sources: LayerSources<'_>, layer: usize, bindings: &mut GgufBindingMap) -> Result<()> {
+    let source = format!("blk.{layer}");
+    let nextn = format!("{source}.nextn");
+    let eh_proj = format!("{nextn}.eh_proj.weight");
+    let inventory = sources.inventory;
+    if !inventory.contains(&eh_proj) {
+        bail!("Qwen4-Exp GGUF declares an MTP block but `{eh_proj}` is missing");
+    }
+    bind_layer(sources, "mtp.layers.0", &source, bindings)?;
+    for (target, role) in [
+        ("pre_fc_norm_embedding", "enorm"),
+        ("pre_fc_norm_hidden", "hnorm"),
+        ("hyper_connection_mixer.hc_norm", "hc_head_norm"),
+    ] {
+        bind_shifted_norm(
+            inventory,
+            bindings,
+            format!("mtp.{target}.weight"),
+            format!("{nextn}.{role}.weight"),
+        );
+    }
+    for (target, role) in [
+        ("input_mix_weight_down", "hc_head_down"),
+        ("input_mix_weight_up", "hc_head_up"),
+    ] {
+        bind(
+            inventory,
+            bindings,
+            format!("mtp.hyper_connection_mixer.{target}.weight"),
+            format!("{nextn}.{role}.weight"),
+        );
+    }
+    let &[_, inputs] = inventory.shape(&eh_proj)? else {
+        bail!("Qwen4-Exp MTP projection `{eh_proj}` must be rank 2");
+    };
+    bind_slices(
+        bindings,
+        &eh_proj,
+        1,
+        inputs,
+        [
+            ("mtp.fc_embedding.weight".to_string(), inputs / 2),
+            ("mtp.fc_hidden.weight".to_string(), inputs / 2),
+        ],
+    )
 }
 
 /// unsloth's converter stores each hyper-connection's down projection and block injection as one
@@ -236,17 +318,20 @@ fn bind_shifted_norm(
     }
 }
 
-/// Decoder layers: `block_count` also counts the MTP blocks (`nextn_predict_layers`), stored
-/// after them and never run in the main stack (llama.cpp `n_layer()`).
-// shortcut: the GGUF MTP head is left unbound (no speculative decoding from a GGUF); bind
-// `blk.{n}.nextn.*` to the native MTP names if it is ever needed.
+/// MTP blocks (`nextn_predict_layers`), stored after the decoder layers.
+fn mtp_layers(archive: &GgufArchive) -> Result<usize> {
+    let key = format!("{ARCHITECTURE}.nextn_predict_layers");
+    match archive.metadata_value(&key) {
+        Some(_) => metadata_usize(archive, &key),
+        None => Ok(0),
+    }
+}
+
+/// Decoder layers: `block_count` also counts the MTP blocks, which never run in the main stack
+/// (llama.cpp `n_layer()`).
 fn decoder_layers(archive: &GgufArchive) -> Result<usize> {
     let blocks = metadata_usize(archive, &format!("{ARCHITECTURE}.block_count"))?;
-    let nextn_key = format!("{ARCHITECTURE}.nextn_predict_layers");
-    let nextn = match archive.metadata_value(&nextn_key) {
-        Some(_) => metadata_usize(archive, &nextn_key)?,
-        None => 0,
-    };
+    let nextn = mtp_layers(archive)?;
     blocks
         .checked_sub(nextn)
         .with_context(|| format!("Qwen4-Exp GGUF has {nextn} MTP blocks for {blocks} blocks"))
@@ -331,6 +416,7 @@ fn synthesize_config(archive: &GgufArchive) -> Result<JsonValue> {
         ("vocab_size".into(), json!(vocab_size)),
         ("hidden_size".into(), json!(usize_at("embedding_length")?)),
         ("num_hidden_layers".into(), json!(layers)),
+        ("mtp_num_hidden_layers".into(), json!(mtp_layers(archive)?)),
         (
             "num_attention_heads".into(),
             json!(usize_at("attention.head_count")?),
@@ -619,6 +705,133 @@ mod tests {
         Ok(GgufArchive::open(&files)?)
     }
 
+    /// One decoder block and the MTP block after it, with the tensor names of the unsloth
+    /// Qwen4-35B-A3B GGUF (`blk.40.*` there).
+    fn mtp_archive() -> Result<(tempfile::NamedTempFile, GgufArchive)> {
+        use candle_core::quantized::{gguf_file, GgmlDType, QTensor};
+        use candle_core::{Device, Tensor};
+        use std::io::Write;
+
+        const HIDDEN: usize = 8;
+        const HC: usize = 4;
+        let mut shapes = vec![
+            ("token_embd.weight".to_string(), vec![16, HIDDEN]),
+            ("output.weight".to_string(), vec![16, HIDDEN]),
+        ];
+        for block in 0..2 {
+            for (role, shape) in [
+                ("attn_q.weight", vec![HIDDEN, HIDDEN]),
+                ("attn_q_norm.weight", vec![HIDDEN]),
+                ("hc_attn_norm.weight", vec![HC * HIDDEN]),
+                ("ffn_down_exps.weight", vec![2, HIDDEN, HIDDEN]),
+            ] {
+                shapes.push((format!("blk.{block}.{role}"), shape));
+            }
+        }
+        for (role, shape) in [
+            ("eh_proj.weight", vec![HIDDEN, 2 * HIDDEN]),
+            ("enorm.weight", vec![HIDDEN]),
+            ("hnorm.weight", vec![HC * HIDDEN]),
+            ("hc_head_norm.weight", vec![HC * HIDDEN]),
+            ("hc_head_down.weight", vec![HC, HC * HIDDEN]),
+            ("hc_head_up.weight", vec![HC * HIDDEN, HC]),
+        ] {
+            shapes.push((format!("blk.1.nextn.{role}"), shape));
+        }
+        let tensors = shapes
+            .into_iter()
+            .map(|(name, shape)| {
+                let tensor =
+                    Tensor::zeros(shape.as_slice(), candle_core::DType::F32, &Device::Cpu)?;
+                Ok((name, QTensor::quantize(&tensor, GgmlDType::F32)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let tensor_refs = tensors
+            .iter()
+            .map(|(name, tensor)| (name.as_str(), tensor))
+            .collect::<Vec<_>>();
+        let architecture = gguf_file::Value::String(ARCHITECTURE.to_string());
+        let u32_value = gguf_file::Value::U32;
+        let metadata_values = [
+            ("block_count", u32_value(2)),
+            ("nextn_predict_layers", u32_value(1)),
+            ("ssm.group_count", u32_value(2)),
+            ("ssm.time_step_rank", u32_value(2)),
+            ("ssm.state_size", u32_value(4)),
+            ("ssm.inner_size", u32_value(8)),
+        ]
+        .map(|(key, value)| (format!("{ARCHITECTURE}.{key}"), value));
+        let mut metadata = vec![("general.architecture", &architecture)];
+        metadata.extend(
+            metadata_values
+                .iter()
+                .map(|(key, value)| (key.as_str(), value)),
+        );
+        let mut file = tempfile::NamedTempFile::new()?;
+        gguf_file::write(file.as_file_mut(), &metadata, &tensor_refs)?;
+        file.as_file_mut().flush()?;
+        let archive = GgufArchive::open_file(file.path())?;
+        Ok((file, archive))
+    }
+
+    #[test]
+    fn mtp_block_binds_to_the_native_mtp_head() -> Result<()> {
+        let (_file, archive) = mtp_archive()?;
+        assert_eq!(decoder_layers(&archive)?, 1);
+        assert_eq!(mtp_layers(&archive)?, 1);
+        let bindings = build_qwen4exp_bindings(&archive)?;
+        let get = |native: &str| {
+            bindings
+                .get(native)
+                .cloned()
+                .with_context(|| format!("missing binding {native}"))
+        };
+        // The MTP block stays out of the main stack.
+        assert!(bindings
+            .get(&format!("{NATIVE_ROOT}.layers.1.self_attn.q_proj.weight"))
+            .is_none());
+        assert_eq!(
+            get(&format!("{NATIVE_ROOT}.layers.0.self_attn.q_proj.weight"))?,
+            GgufTensorBinding::tensor("blk.0.attn_q.weight")
+        );
+        assert_eq!(
+            get("mtp.layers.0.self_attn.q_proj.weight")?,
+            GgufTensorBinding::tensor("blk.1.attn_q.weight")
+        );
+        assert_eq!(
+            get("mtp.layers.0.mlp.experts.down_proj.weight")?,
+            GgufTensorBinding::tensor("blk.1.ffn_down_exps.weight")
+        );
+        let shifted = |source: &str| GgufTensorBinding::tensor(source).affine(1.0, -1.0);
+        assert_eq!(
+            get("mtp.layers.0.attn_hyper_connection.hc_norm.weight")?,
+            shifted("blk.1.hc_attn_norm.weight")
+        );
+        assert_eq!(
+            get("mtp.pre_fc_norm_embedding.weight")?,
+            shifted("blk.1.nextn.enorm.weight")
+        );
+        assert_eq!(
+            get("mtp.pre_fc_norm_hidden.weight")?,
+            shifted("blk.1.nextn.hnorm.weight")
+        );
+        assert_eq!(
+            get("mtp.hyper_connection_mixer.hc_norm.weight")?,
+            shifted("blk.1.nextn.hc_head_norm.weight")
+        );
+        assert_eq!(
+            get("mtp.hyper_connection_mixer.input_mix_weight_down.weight")?,
+            GgufTensorBinding::tensor("blk.1.nextn.hc_head_down.weight")
+        );
+        let eh_proj = GgufTensorBinding::tensor("blk.1.nextn.eh_proj.weight");
+        assert_eq!(
+            get("mtp.fc_embedding.weight")?,
+            eh_proj.clone().slice(1, 0, 8)
+        );
+        assert_eq!(get("mtp.fc_hidden.weight")?, eh_proj.slice(1, 8, 8));
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires MISTRALRS_TEST_QWEN4EXP_GGUF_DIR and MISTRALRS_TEST_QWEN4EXP_PROJECTOR"]
     fn local_qwen4exp_projector_config_and_bindings_are_complete() -> Result<()> {
@@ -694,23 +907,24 @@ mod tests {
             source_names(binding, &mut bound);
         }
         let bound = bound.into_iter().collect::<std::collections::HashSet<_>>();
-        let mtp_block = format!("blk.{layers}.");
         let unbound = archive
             .tensors()
             .keys()
-            .filter(|name| {
-                !bound.contains(name.as_str())
-                    && *name != "per_layer_token_embd.weight"
-                    && !name.starts_with(&mtp_block)
-            })
+            .filter(|name| !bound.contains(name.as_str()) && *name != "per_layer_token_embd.weight")
             .collect::<Vec<_>>();
         assert!(unbound.is_empty(), "unbound GGUF tensors: {unbound:?}");
+        assert_eq!(text.mtp_num_hidden_layers, 1);
         for native in [
             "model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight",
             "model.language_model.layers.1.ple.conv1d.weight",
             "model.language_model.layers.0.linear_attn.A_log",
             "model.language_model.layers.0.mlp.experts.down_proj.weight",
             "model.language_model.hyper_connection_mixer.hc_norm.weight",
+            "mtp.fc_embedding.weight",
+            "mtp.fc_hidden.weight",
+            "mtp.hyper_connection_mixer.input_mix_weight_up.weight",
+            "mtp.layers.0.self_attn.indexer.index_qk_proj.weight",
+            "mtp.layers.0.mlp.experts.down_proj.weight",
         ] {
             assert!(bindings.get(native).is_some(), "missing binding {native}");
         }

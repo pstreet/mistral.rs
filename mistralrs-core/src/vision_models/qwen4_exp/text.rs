@@ -714,7 +714,7 @@ impl Qwen4ExpTextModel {
     }
 
     /// The decode step is graph-capturable unless PLE rows must be gathered on the host.
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub fn supports_decode_graphs(&self) -> bool {
         self.layers
             .iter()
@@ -864,7 +864,7 @@ impl Qwen4ExpTextModel {
                 }
             }
         }
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
         let mut layouts = HashMap::new();
 
         let mut res = xs.repeat((1, 1, self.hc))?;
@@ -872,8 +872,8 @@ impl Qwen4ExpTextModel {
         let n_layers = self.layers.len();
         for (i, layer) in self.layers.iter().enumerate() {
             res = self.mapper.map(res, i)?;
-            #[cfg(feature = "cuda")]
-            let layout = if res.device().is_cuda() {
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
+            let layout = if crate::cuda::qwen4_exp::runs_on(res.device()) {
                 let location = res.device().location();
                 if let std::collections::hash_map::Entry::Vacant(entry) = layouts.entry(location) {
                     entry.insert(if rectangular {
@@ -894,7 +894,7 @@ impl Qwen4ExpTextModel {
             let step = QsaStep {
                 mode,
                 positions: &positions,
-                #[cfg(feature = "cuda")]
+                #[cfg(any(feature = "cuda", feature = "rocm"))]
                 layout,
             };
             if let Some(ple) = &layer.ple {
@@ -924,7 +924,7 @@ impl Qwen4ExpTextModel {
                     &state,
                     &PleBatch {
                         seqs: &spans,
-                        #[cfg(feature = "cuda")]
+                        #[cfg(any(feature = "cuda", feature = "rocm"))]
                         layout,
                     },
                     pre_state.as_ref().map(|_| &mut conv_inputs),

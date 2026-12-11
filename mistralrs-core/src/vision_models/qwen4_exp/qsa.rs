@@ -49,12 +49,12 @@ pub(super) struct QsaStep<'a> {
     pub mode: QsaMode,
     /// Absolute kv position of every flattened token, host side (non-paged path only).
     pub positions: &'a [Option<usize>],
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub layout: Option<&'a crate::cuda::qwen4_exp::TokenLayout>,
 }
 
 #[derive(Clone)]
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "cuda", feature = "rocm")), allow(dead_code))]
 struct QsaAuxCache {
     raw: Tensor,
     block_keys: Tensor,
@@ -71,7 +71,7 @@ pub(super) struct QsaAttention {
     pub(super) index_q_norm: GemmaRmsNorm,
     pub(super) index_k_norm: GemmaRmsNorm,
     // (1 + w) in f32 for the fused block finalize
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "cuda", feature = "rocm")), allow(dead_code))]
     index_k_norm_f32: Tensor,
     num_heads: usize,
     num_kv_heads: usize,
@@ -82,7 +82,7 @@ pub(super) struct QsaAttention {
     paged_attn: Option<PagedAttention>,
     sdpa_params: SdpaParams,
     eps: f64,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "cuda", feature = "rocm")), allow(dead_code))]
     aux_cache: Mutex<Option<QsaAuxCache>>,
 }
 
@@ -311,7 +311,7 @@ impl QsaAttention {
         rope_partial_neox(&q, cos, sin)
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn aux_cache(
         &self,
         key_cache: &Tensor,
@@ -357,7 +357,7 @@ impl QsaAttention {
         self.half_rot
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+    #[cfg_attr(not(any(feature = "cuda", feature = "rocm")), allow(unused_variables))]
     fn forward_paged(&self, inputs: PagedQsaInputs<'_>) -> Result<Tensor> {
         let PagedQsaInputs {
             paged_attn,
@@ -375,8 +375,8 @@ impl QsaAttention {
             step,
         } = inputs;
         let (b_sz, _, seq_len, _) = q.dims4()?;
-        #[cfg(feature = "cuda")]
-        if q.device().is_cuda() {
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        if crate::cuda::qwen4_exp::runs_on(q.device()) {
             use crate::cuda::qwen4_exp as kernels;
             let block_size = metadata
                 .block_size
@@ -518,7 +518,7 @@ impl QsaAttention {
             return y.reshape((b_sz, seq_len, ()));
         }
         candle_core::bail!(
-            "Qwen4-Exp paged attention requires CUDA; run with paged attention disabled on this device"
+            "Qwen4-Exp paged attention requires a CUDA or ROCm GPU; run with paged attention disabled on this device"
         )
     }
 
@@ -682,7 +682,7 @@ struct UnpagedQsaInputs<'a> {
     step: &'a QsaStep<'a>,
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 fn per_sequence_block_tables(block_tables: &Tensor, n_seqs: usize) -> Result<Tensor> {
     let (rows, width) = block_tables.dims2()?;
     if rows == n_seqs {
@@ -697,7 +697,7 @@ fn per_sequence_block_tables(block_tables: &Tensor, n_seqs: usize) -> Result<Ten
         .contiguous()
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 fn last_row_per_sequence(lens: &Tensor, n_seqs: usize) -> Result<Tensor> {
     let rows = lens.dim(0)?;
     if rows == n_seqs {

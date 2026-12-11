@@ -23,24 +23,24 @@ const IQ4_NL_BLOCK_BYTES: usize = 18;
 const KVALUES_IQ4_NL: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 ];
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 const RESIDENT_GROUP: usize = 32;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 const RESIDENT_RESERVE_BYTES: usize = 2 << 30;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 const RESIDENT_BITS: [usize; 2] = [8, 4];
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 const PLANNED_RESIDENT_BITS: usize = 4;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 const RESIDENT_COPY_ROWS: usize = 1 << 20;
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 fn resident_bytes(rows: usize, head_dim: usize, bits: usize) -> usize {
     rows * (head_dim * bits / 8 + head_dim / RESIDENT_GROUP * 2)
 }
 
 /// Device bytes of the resident n-gram table at the precision the device map plans for.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) fn planned_resident_table_bytes(cfg: &TextConfig, ple: &PleConfig) -> usize {
     let rows = PleHash::new(cfg, ple, 0).vocab_sizes.iter().sum::<u64>() as usize;
     resident_bytes(rows, ple.head_dim(), PLANNED_RESIDENT_BITS)
@@ -177,7 +177,7 @@ impl PleHash {
         }
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn ffi(&self) -> Result<crate::cuda::qwen4_exp::Q4PleHashParams> {
         use crate::cuda::qwen4_exp::{PLE_MAX_HEADS, PLE_MAX_NGRAM};
         if self.multipliers.len() > PLE_MAX_NGRAM || self.num_heads() > PLE_MAX_HEADS {
@@ -211,7 +211,7 @@ enum TableSource {
     /// One tensor in the GGUF memory map; `load_gguf` admits only IQ4_NL, which llama.cpp emits.
     Gguf {
         archive: Arc<GgufArchive>,
-        #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+        #[cfg_attr(not(any(feature = "cuda", feature = "rocm")), allow(dead_code))]
         rows: usize,
     },
 }
@@ -219,14 +219,14 @@ enum TableSource {
 struct PleTable {
     source: TableSource,
     head_dim: usize,
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     device_index: Option<(Tensor, Tensor)>,
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     resident: Option<ResidentTable>,
 }
 
 /// Device copy of the table in a gather-kernel format so decode never faults on host pages.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 struct ResidentTable {
     data: Tensor,
     scales: Option<Tensor>,
@@ -252,6 +252,8 @@ fn dequantize_iq4_nl_row(src: &[u8], out: &mut [f32]) {
 }
 
 impl PleTable {
+    // Only the CUDA unified-memory path reads `device` here.
+    #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
     fn load(vb: &ShardedVarBuilder, head_dim: usize, device: &Device) -> Result<Self> {
         if let Some(archive) = vb.raw_gguf() {
             return Self::load_gguf(archive, head_dim);
@@ -308,11 +310,12 @@ impl PleTable {
                 dtype,
             },
             head_dim,
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
             device_index: None,
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
             resident: None,
         };
+        // Unified-memory CUDA devices read the mapped table in place; HIP builds copy it or gather rows.
         #[cfg(feature = "cuda")]
         if device.is_cuda() && device_reads_pageable_memory(device)? {
             let TableSource::Shards {
@@ -333,7 +336,7 @@ impl PleTable {
             ));
             tracing::debug!("Qwen4-Exp PLE rows can be gathered through pageable memory access");
         }
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(any(feature = "cuda", feature = "rocm")))]
         let _ = device;
         Ok(table)
     }
@@ -359,15 +362,15 @@ impl PleTable {
         Ok(Self {
             source: TableSource::Gguf { archive, rows },
             head_dim,
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
             device_index: None,
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
             resident: None,
         })
     }
 
     /// Element dtype of the rows `device_index` points at.
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn shard_dtype(&self) -> DType {
         match &self.source {
             TableSource::Shards { dtype, .. } => *dtype,
@@ -375,7 +378,7 @@ impl PleTable {
         }
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn total_rows(&self) -> Result<usize> {
         match &self.source {
             TableSource::Shards {
@@ -388,7 +391,7 @@ impl PleTable {
         }
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn fallback_path(&self) -> &'static str {
         if self.device_index.is_some() {
             "the GPU reads rows from the memory map (slow)"
@@ -399,7 +402,7 @@ impl PleTable {
 
     /// Move the whole table into device memory when it fits beside a working reserve: GGUF IQ4_NL rows
     /// are copied as is, safetensors rows are quantized to 8 or 4 bits.
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn make_resident(&mut self, device: &Device) -> Result<()> {
         if !self.head_dim.is_multiple_of(RESIDENT_GROUP) {
             tracing::warn!(
@@ -455,7 +458,7 @@ impl PleTable {
         Ok(())
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn copy_iq4_nl(
         &self,
         archive: &GgufArchive,
@@ -463,7 +466,8 @@ impl PleTable {
         device: &Device,
     ) -> Result<ResidentTable> {
         let row_bytes = iq4_nl_row_bytes(self.head_dim);
-        let bytes = archive.tensor_data(GGUF_TABLE_NAME)?.bytes();
+        let table = archive.tensor_data(GGUF_TABLE_NAME)?;
+        let bytes = table.bytes();
         let data = unsafe { Tensor::empty((rows, row_bytes), DType::U8, device)? };
         for (chunk, src) in bytes.chunks(RESIDENT_COPY_ROWS * row_bytes).enumerate() {
             data.slice_set(
@@ -480,7 +484,7 @@ impl PleTable {
         })
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn quantize_shards(&self, args: QuantizeShards<'_>) -> Result<ResidentTable> {
         use rayon::prelude::*;
         let QuantizeShards {
@@ -604,7 +608,7 @@ impl PleTable {
     }
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 struct QuantizeShards<'a> {
     raw: &'a MmapedSafetensors,
     names: &'a [String],
@@ -616,7 +620,7 @@ struct QuantizeShards<'a> {
 }
 
 /// Drop the page cache behind a mapped range; on unified memory the allocator can't reclaim it.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 fn evict_page_cache(data: &[u8]) {
     #[cfg(target_os = "linux")]
     {
@@ -735,7 +739,7 @@ pub(super) struct PleState<'a> {
 /// Where each logical sequence sits on the flattened token axis.
 pub(super) struct PleBatch<'a> {
     pub seqs: &'a [(usize, usize)],
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub layout: Option<&'a crate::cuda::qwen4_exp::TokenLayout>,
 }
 
@@ -743,7 +747,7 @@ pub(super) struct PleBatch<'a> {
 pub(super) struct PleLayer {
     table: PleTable,
     hash: PleHash,
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     hash_ffi: crate::cuda::qwen4_exp::Q4PleHashParams,
     key_proj: Arc<dyn QuantMethod>,
     value_proj: Arc<dyn QuantMethod>,
@@ -780,7 +784,7 @@ impl PleLayer {
             .squeeze(1)?
             .contiguous()?;
         Ok(Self {
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
             hash_ffi: hash.ffi()?,
             table,
             hash,
@@ -809,15 +813,15 @@ impl PleLayer {
         })
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub(super) fn gathers_on_device(&self) -> bool {
         self.table.resident.is_some() || self.table.device_index.is_some()
     }
 
     /// Quantize the n-gram table into device memory if it fits; call once the rest of the model is loaded.
     pub(super) fn make_table_resident(&mut self, device: &Device) -> Result<()> {
-        #[cfg(feature = "cuda")]
-        if device.is_cuda() {
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        if crate::cuda::qwen4_exp::runs_on(device) {
             return self.table.make_resident(device);
         }
         let _ = device;
@@ -839,7 +843,7 @@ impl PleLayer {
         let width = dims[dims.len() - 1];
         let flat = hidden_states.reshape(((), width))?;
         let n_tokens = flat.dim(0)?;
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
         if let (true, Some(layout)) = (self.gathers_on_device(), batch.layout) {
             let rows = crate::cuda::qwen4_exp::ple_hash(
                 tokens,
@@ -895,8 +899,8 @@ impl PleLayer {
     fn gate(&self, emb: &Tensor, flat: &Tensor) -> Result<(Tensor, Tensor)> {
         let key = self.key_proj.forward(emb)?;
         let value = self.value_proj.forward(emb)?;
-        #[cfg(feature = "cuda")]
-        if flat.device().is_cuda() {
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        if crate::cuda::qwen4_exp::runs_on(flat.device()) {
             return crate::cuda::qwen4_exp::ple_gate(
                 &key,
                 flat,
@@ -1056,12 +1060,12 @@ mod tests {
     use super::*;
     use crate::vision_models::qwen4_exp::config::tests::flash_next_text_config;
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     #[test]
     fn iq4_nl_gather_matches_host_dequant() -> Result<()> {
         const HEAD_DIM: usize = 160;
         const ROWS: usize = 37;
-        let device = Device::new_cuda(0)?;
+        let device = crate::cuda::qwen4_exp::test_device()?;
         let row_bytes = iq4_nl_row_bytes(HEAD_DIM);
         let mut state = 0x2545_f491_4f6c_dd1du64;
         let mut table = vec![0u8; ROWS * row_bytes];
@@ -1104,7 +1108,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     #[test]
     fn planned_table_matches_checkpoint_rows() {
         // The checkpoint pads the hashed rows up to a multiple of its shard count

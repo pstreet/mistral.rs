@@ -162,6 +162,7 @@ fn build_rocm() {
     println!("cargo:rerun-if-changed=src/cuda/moe_gemm.cu");
     println!("cargo:rerun-if-changed=src/cuda/moe_gemm_wmma.cu");
     println!("cargo:rerun-if-changed=src/cuda/moe_gemv.cu");
+    println!("cargo:rerun-if-changed=src/cuda/qwen4_exp.cu");
     println!("cargo:rerun-if-changed=src/cuda/moe_utils.h");
     println!("cargo:rerun-if-changed=src/rocm_ck_flash_attn");
     println!("cargo:rerun-if-env-changed=CANDLE_ROCM_PATH");
@@ -190,6 +191,7 @@ fn build_rocm() {
         ("src/cuda/moe_gemm.cu", Some("cuda_thrust.h")),
         ("src/cuda/moe_gemm_wmma.cu", Some("cuda_thrust.h")),
         ("src/cuda/moe_gemv.cu", Some("cuda_thrust.h")),
+        ("src/cuda/qwen4_exp.cu", None),
     ];
     for (src, extra_include) in kernels {
         let stem = Path::new(src)

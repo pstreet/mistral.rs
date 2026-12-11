@@ -8078,11 +8078,11 @@ impl DeviceMappedModelLoader for Qwen4ExpLoader {
         let hc_hidden = text.hc_hidden_size();
         let hyper = 2 * hc_hidden * (2 * text.hc_lowrank + text.hc_count + 1);
         // The n-gram table is never a weight tensor but is quantized into device memory after loading
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
         let table_bytes = ple.as_ref().map_or(0, |ple| {
             crate::vision_models::qwen4_exp::planned_resident_table_bytes(text, ple)
         });
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(any(feature = "cuda", feature = "rocm")))]
         let table_bytes = 0;
         Ok(text
             .layer_types()
@@ -8160,14 +8160,14 @@ impl DeviceMappedModelLoader for Qwen4ExpLoader {
     fn unbound_layer_bytes(&self, config: &str) -> Result<Vec<(usize, usize)>> {
         let cfg: Qwen4ExpConfig = serde_json::from_str(config)?;
         let text = &cfg.text_config;
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
         return Ok(text.ple()?.map_or_else(Vec::new, |ple| {
             vec![(
                 ple.layer_idx,
                 crate::vision_models::qwen4_exp::planned_resident_table_bytes(text, &ple),
             )]
         }));
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(any(feature = "cuda", feature = "rocm")))]
         {
             let _ = text;
             Ok(Vec::new())

@@ -42,7 +42,7 @@ mod text;
 
 pub(crate) use crate::vision_models::qwen3_vl::Qwen3VLProcessor as Qwen4ExpProcessor;
 pub(crate) use config::Config;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) use ple::planned_resident_table_bytes;
 
 /// Hybrid paged config that also budgets for the per-token QSA aux cache beside the KV cache.
@@ -476,11 +476,11 @@ impl MultimodalModel for Qwen4ExpModel {
     fn max_seq_len(&self) -> usize {
         self.text.max_seq_len
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn supports_cuda_decode_graphs(&self) -> bool {
         self.text.supports_decode_graphs()
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn supports_cuda_decode_graphs_for_args(&self, model_specific_args: &dyn Any) -> bool {
         self.supports_cuda_decode_graphs()
             && model_specific_args

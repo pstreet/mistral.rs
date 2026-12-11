@@ -25,7 +25,7 @@ pub mod moe;
 pub(crate) mod ops_cuda_role;
 #[cfg(feature = "cuda")]
 pub(crate) mod preload;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) mod qwen4_exp;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) mod speculative_rejection;

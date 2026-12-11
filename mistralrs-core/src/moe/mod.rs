@@ -15,7 +15,7 @@ pub use cpu_moe::{
     ALL_LAYERS as CPU_MOE_ALL_LAYERS,
 };
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) use experts::GROUPED_PREFILL_MIN_TOKENS;
 #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 pub(crate) use experts::HOT_FORWARDS as HOT_EXPERT_FORWARDS;

@@ -17,12 +17,12 @@ use crate::speculative::{
     SpeculativeTargetMixin,
 };
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 const GROUPED_VERIFY_GRAPH_DEPTHS: [usize; 2] = [3, 4];
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 const GROUPED_VERIFY_GRAPH_MAX_BATCH: usize = 8;
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 fn max_verify_graph_batch(depth: usize) -> usize {
     if GROUPED_VERIFY_GRAPH_DEPTHS.contains(&depth) {
         GROUPED_VERIFY_GRAPH_MAX_BATCH
@@ -203,9 +203,9 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
             .into_iter()
             .map(|depth| {
                 // Limit retained graph buffers on unified memory, including the compact grouped MoE shape.
-                #[cfg(feature = "cuda")]
+                #[cfg(any(feature = "cuda", feature = "rocm"))]
                 let max_batch = Some(max_verify_graph_batch(depth));
-                #[cfg(not(feature = "cuda"))]
+                #[cfg(not(any(feature = "cuda", feature = "rocm")))]
                 let max_batch = None;
                 SpeculativeGraphPlan::new(depth, max_batch)
             })
@@ -280,7 +280,7 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
     }
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 mod tests {
     use super::max_verify_graph_batch;
 

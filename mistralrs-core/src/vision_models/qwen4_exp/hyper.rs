@@ -62,8 +62,8 @@ impl GatedResidual {
     }
 
     pub(super) fn norm(&self, res: &Tensor) -> Result<Tensor> {
-        #[cfg(feature = "cuda")]
-        if res.device().is_cuda() {
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        if crate::cuda::qwen4_exp::runs_on(res.device()) {
             return crate::cuda::qwen4_exp::hc_norm(res, &self.norm_weight, self.hc, self.eps);
         }
         grouped_rms_norm(res, &self.norm_weight, self.hc, self.eps)
@@ -74,8 +74,8 @@ impl GatedResidual {
         let lo = self.down.forward(xn)?;
         let lo = candle_nn::ops::silu(&(lo / self.hc as f64)?)?;
         let gate = self.up.forward(&lo)?;
-        #[cfg(feature = "cuda")]
-        if xn.device().is_cuda() {
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        if crate::cuda::qwen4_exp::runs_on(xn.device()) {
             return crate::cuda::qwen4_exp::hc_mix(xn, &gate, self.hc);
         }
         let mut shape = xn.dims().to_vec();
@@ -106,8 +106,8 @@ impl GatedResidual {
         next: Option<&GatedResidual>,
     ) -> Result<(Tensor, Option<Tensor>)> {
         let next = next.filter(|next| next.norm_weight.device().same_device(res.device()));
-        #[cfg(feature = "cuda")]
-        if res.device().is_cuda() {
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        if crate::cuda::qwen4_exp::runs_on(res.device()) {
             return crate::cuda::qwen4_exp::hc_combine(
                 res,
                 out,
@@ -160,9 +160,9 @@ pub(super) fn grouped_rms_norm(
         .to_dtype(x.dtype())
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 mod tests {
-    use candle_core::{DType, Device, Result, Tensor};
+    use candle_core::{DType, Result, Tensor};
 
     use super::grouped_rms_norm;
 
@@ -176,7 +176,7 @@ mod tests {
 
     #[test]
     fn fused_hyper_connection_kernels_match_reference() -> Result<()> {
-        let device = Device::new_cuda(0)?;
+        let device = crate::cuda::qwen4_exp::test_device()?;
         let (tokens, hc, hidden) = (5, 4, 96);
         let res =
             Tensor::randn(0f32, 1.0, (tokens, hc * hidden), &device)?.to_dtype(DType::BF16)?;
