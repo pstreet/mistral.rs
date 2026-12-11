@@ -30,10 +30,10 @@ use std::sync::Arc;
 use crate::layers::Activation;
 
 /// VRAM a hot cache leaves free when it is built: past the dedicated memory, WDDM (WSL2) spills
-/// allocations to shared host memory instead of failing them. The prefill and decode buffers
-/// allocated after the cache took 1.6 to 2 GiB on Qwen4-35B-A3B (gfx1102, 16 GiB).
+/// allocations to shared host memory instead of failing them. With 2 GiB, the buffers and the decode
+/// graph allocated after the cache still took the RX 7600 XT to 15.1-15.2 of 16 GiB (Qwen4-35B-A3B).
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-const HOT_CACHE_FREE_RESERVE_BYTES: usize = 3 << 30;
+const HOT_CACHE_FREE_RESERVE_BYTES: usize = 5 << 29;
 
 pub use config::{prelog_moe_backend, ExpertProj, ExpertProjNames, MoEExpertsConfig};
 #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]

@@ -713,13 +713,16 @@ impl Qwen4ExpTextModel {
             .stage_prefixes(&self.cache.hybrid(), &stash, rows)
     }
 
-    /// The decode step is graph-capturable unless PLE rows must be gathered on the host.
+    /// The decode step is graph-capturable when the PLE rows are gathered on the device, or on the host
+    /// between the segments of a ROCm capture.
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub fn supports_decode_graphs(&self) -> bool {
-        self.layers
-            .iter()
-            .filter_map(|layer| layer.ple.as_ref())
-            .all(PleLayer::gathers_on_device)
+        cfg!(all(feature = "rocm", not(feature = "cuda")))
+            || self
+                .layers
+                .iter()
+                .filter_map(|layer| layer.ple.as_ref())
+                .all(PleLayer::gathers_on_device)
     }
 
     pub fn embed_tokens(&self, input_ids: &Tensor) -> Result<Tensor> {

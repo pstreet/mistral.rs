@@ -578,6 +578,21 @@ impl PleTable {
         })
     }
 
+    /// Host gather of the `[tokens, heads]` row ids `ple_hash` wrote, as `[tokens, heads * head_dim]`.
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    fn gather_device_rows(&self, rows: &Tensor, dtype: DType) -> Result<Tensor> {
+        let (tokens, heads) = rows.dims2()?;
+        let ids = rows
+            .flatten_all()?
+            .to_vec1::<i64>()?
+            .into_iter()
+            .map(|row| row as u64)
+            .collect::<Vec<_>>();
+        self.gather_host(&ids, rows.device())?
+            .reshape((tokens, heads * self.head_dim))?
+            .to_dtype(dtype)
+    }
+
     /// Host gather of `rows` into a `[rows.len(), head_dim]` tensor on `device`.
     fn gather_host(&self, rows: &[u64], device: &Device) -> Result<Tensor> {
         let outside = |row: u64| {
@@ -621,6 +636,21 @@ impl PleTable {
                 Tensor::from_vec(out, (rows.len(), self.head_dim), device)
             }
         }
+    }
+}
+
+/// The row gather of a table kept in RAM, run between two decode graph segments: the hash before
+/// it and the gate and conv after it stay on the device.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+struct HostRowGather {
+    table: Arc<PleTable>,
+    dtype: DType,
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+impl crate::pipeline::graph_segments::HostBoundary for HostRowGather {
+    fn run(&self, inputs: &[Tensor]) -> Result<Tensor> {
+        self.table.gather_device_rows(&inputs[0], self.dtype)
     }
 }
 
@@ -761,7 +791,7 @@ pub(super) struct PleBatch<'a> {
 
 /// Hashed n-gram embedding injected into every hyper-connection stream (HF `Qwen4ExpTextPLELayer`).
 pub(super) struct PleLayer {
-    table: PleTable,
+    table: Arc<PleTable>,
     hash: PleHash,
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     hash_ffi: crate::cuda::qwen4_exp::Q4PleHashParams,
@@ -802,7 +832,7 @@ impl PleLayer {
         Ok(Self {
             #[cfg(any(feature = "cuda", feature = "rocm"))]
             hash_ffi: hash.ffi()?,
-            table,
+            table: Arc::new(table),
             hash,
             key_proj: ReplicatedLayer::new(
                 ple.embed_dim,
@@ -834,11 +864,34 @@ impl PleLayer {
         self.table.resident.is_some() || self.table.device_index.is_some()
     }
 
+    /// The table rows of `rows` gathered on the host: a decode graph capture splits here and replays
+    /// the gather between its segments.
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    fn gather_rows_on_host(&self, rows: &Tensor, dtype: DType) -> Result<Tensor> {
+        let gather = Arc::new(HostRowGather {
+            table: self.table.clone(),
+            dtype,
+        });
+        let (tokens, heads) = rows.dims2()?;
+        let shape = candle_core::Shape::from((tokens, heads * self.table.head_dim));
+        match crate::pipeline::graph_segments::split_capture(
+            gather.clone(),
+            &[rows],
+            &shape,
+            dtype,
+        )? {
+            Some(emb) => Ok(emb),
+            None => crate::pipeline::graph_segments::HostBoundary::run(&*gather, &[rows.clone()]),
+        }
+    }
+
     /// Quantize the n-gram table into device memory if it fits; call once the rest of the model is loaded.
     pub(super) fn make_table_resident(&mut self, device: &Device) -> Result<()> {
         #[cfg(any(feature = "cuda", feature = "rocm"))]
         if crate::cuda::qwen4_exp::runs_on(device) && !cpu_ple() {
-            return self.table.make_resident(device);
+            return Arc::get_mut(&mut self.table)
+                .ok_or_else(|| candle_core::Error::msg("PLE table is shared before it is placed"))?
+                .make_resident(device);
         }
         let _ = device;
         tracing::info!("Qwen4-Exp PLE rows are gathered from the memory-mapped table on the host");
@@ -860,7 +913,8 @@ impl PleLayer {
         let flat = hidden_states.reshape(((), width))?;
         let n_tokens = flat.dim(0)?;
         #[cfg(any(feature = "cuda", feature = "rocm"))]
-        if let (true, Some(layout)) = (self.gathers_on_device(), batch.layout) {
+        if let (true, Some(layout)) = (crate::cuda::qwen4_exp::runs_on(flat.device()), batch.layout)
+        {
             let rows = crate::cuda::qwen4_exp::ple_hash(
                 tokens,
                 layout,
@@ -883,7 +937,7 @@ impl PleLayer {
                     self.table.head_dim,
                     self.table.shard_dtype(),
                 )?,
-                (None, None) => unreachable!("checked by gathers_on_device"),
+                (None, None) => self.gather_rows_on_host(&rows, flat.dtype())?,
             }
             .to_dtype(flat.dtype())?;
             let (gated, normed) = self.gate(&emb, &flat)?;
