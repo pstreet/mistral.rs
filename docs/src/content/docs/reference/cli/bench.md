@@ -10,7 +10,7 @@ sidebar:
 Run performance benchmarks for base or LoRA model generation
 
 ```
-mistralrs bench [OPTIONS] [COMMAND]
+mistralrs bench [OPTIONS] [MAX_SEQ_LEN_ALIAS] [COMMAND]
 ```
 
 | Option | Default | Description |
@@ -22,7 +22,7 @@ mistralrs bench [OPTIONS] [COMMAND]
 | `--hf-overrides <HF_OVERRIDES>` |  | Recursively merged JSON overrides for the Hugging Face model config |
 | `--max-model-len <MAX_MODEL_LEN>` |  | Runtime model context length |
 | `--format <FORMAT>` |  | Model format: plain (safetensors), GGUF, or GGML. Auto-detected from `-f` when not specified. Possible values: `plain`, `gguf`, `ggml`. |
-| `-f, --quantized-file <QUANTIZED_FILE>` |  | GGUF/GGML filename(s); the suffix selects the format (semicolon-separated for multiple) |
+| `-f, --quantized-file <QUANTIZED_FILE>` |  | GGUF/GGML filename(s); the suffix selects the format (semicolon-separated for multiple). Naming any one shard of a split GGUF expands to all siblings |
 | `--mmproj <MMPROJ>` |  | GGUF projector override; auto-selected when unambiguous (semicolon-separated for multiple) |
 | `--tok-model-id <TOK_MODEL_ID>` |  | Optional model ID overriding configuration, tokenizer, and processor assets for a quantized model |
 | `--gqa <GQA>` | `1` | GQA value for GGML models |
@@ -45,12 +45,19 @@ mistralrs bench [OPTIONS] [COMMAND]
 | `--cpu` | `false` | Force CPU-only execution |
 | `--device <DEVICE>` |  | Explicit device: "cpu", "cuda:<idx>", or "hip:<idx>". Omit to auto-select (native GPU serving this build, else CPU). The API qualifier is the vendor-API choice; the index is per-API |
 | `-n, --device-layers <DEVICE_LAYERS>` |  | Device layer mapping (format: ORD:NUM;... e.g., "0:10;1:20") Omit for automatic device mapping |
+| `--cpu-embeddings` | `false` | Keep the token embedding table in RAM (also MISTRALRS_CPU_EMBEDDINGS=1): the layers and the head stay on the GPU, decode graphs stay on. Automatic device mapping turns it on by itself when that is what lets every layer fit (MISTRALRS_CPU_EMBEDDINGS=0 stops it) |
+| `--cpu-moe` | `false` | Keep the routed experts of every MoE layer in RAM (also MISTRALRS_CPU_MOE=1): attention, norms, the router and shared experts stay on the GPU; only the hidden states of each MoE block and its top-k routing cross over. On ROCm, batches of at least 384 tokens (MISTRALRS_MOE_GPU_PREFILL_MIN_TOKENS, 0 turns it off) copy their routed GGUF experts to the GPU and run them there |
+| `--n-cpu-moe <N>` |  | Keep the routed experts of the last N layers in RAM (also MISTRALRS_N_CPU_MOE=N), the first layers keep theirs on the GPU. Automatic device mapping picks the smallest N by itself when that lets every layer fit (MISTRALRS_CPU_MOE=0 stops it) |
+| `--moe-hot-cache-mb <MB>` |  | VRAM in MB for a cache of the most-routed experts of the layers whose experts are in RAM (also MISTRALRS_MOE_HOT_CACHE_MB): those run on the GPU from copies of their GGUF blocks (BF16 copies for the types without a GPU MoE kernel), the others on the CPU. GGUF experts only, off by default. The cache is built at the first request, after the KV cache: it takes from the runtime reserve, keep it small |
+| `--no-kv-offload` | `false` | Keep the KV cache in RAM and run attention on the CPU next to it, so every weight can stay on the GPU (llama.cpp -nkvo). Only the query and the attention output cross the bus each layer; PagedAttention and decode graphs are off with it |
+| `--cpu-ple` | `false` | Keep the Qwen4-Exp PLE n-gram table in RAM (also MISTRALRS_CPU_PLE=1) instead of copying it to the GPU when it fits: its VRAM goes to the layers and the expert hot cache, and the few rows each step reads are gathered on the host |
 | `--topology <TOPOLOGY>` |  | Topology YAML file for device mapping |
 | `--hf-cache <HF_CACHE>` |  | Custom Hugging Face cache directory |
 | `--max-seq-len <MAX_SEQ_LEN>` | `4096` | Max sequence length for automatic device mapping |
 | `--max-batch-size <MAX_BATCH_SIZE>` | `1` | Max batch size for automatic device mapping |
 | `--paged-attn <MODE>` | `auto` | PagedAttention mode - auto: enabled on CUDA/ROCm, disabled on Metal/CPU (default) - on: force enable (fails if unsupported) - off: force disable. Possible values: `auto`, `on`, `off`. |
-| `--pa-context-len <CONTEXT_LEN>` |  | Allocate KV cache for this context length. If not specified, defaults to using 90% of available VRAM |
+| `--pa-context-len <CONTEXT_LEN>` |  | Allocate KV cache for this context length (total tokens the KV pool can hold). Overrides the model's native `max_seq_len` from GGUF metadata |
+| `<MAX_SEQ_LEN_ALIAS>` |  | Alias for `context_len` — matches the GGUF `max_seq_len` field name |
 | `--pa-memory-mb <MEMORY_MB>` |  | GPU memory to allocate in MBs (alternative to context-len) |
 | `--pa-memory-fraction <MEMORY_FRACTION>` |  | GPU memory utilization fraction 0.0-1.0 (alternative to context-len/memory-mb) |
 | `--pa-block-size <BLOCK_SIZE>` |  | Tokens per block (default: 32 on CUDA/ROCm) |
@@ -67,7 +74,7 @@ mistralrs bench [OPTIONS] [COMMAND]
 | `--matformer-slice-name <MATFORMER_SLICE_NAME>` |  | MatFormer slice to load (must match a slice name in the config file) |
 | `--mtp` | `false` | Enable MTP speculative decoding with the head built into the model checkpoint |
 | `--mtp-model <MTP_MODEL>` |  | MTP assistant model id or path |
-| `--mtp-n-predict <MTP_N_PREDICT>` |  | Number of MTP draft tokens to propose per target step |
+| `--mtp-n-predict <MTP_N_PREDICT>` |  | Fixed MTP draft tokens per step; omit to adapt the depth automatically |
 | `--mtp-draft-sampling <MTP_DRAFT_SAMPLING>` | `auto` | MTP draft sampling policy. Auto uses probabilistic DFlash2 drafting when supported. Possible values: `auto`, `greedy`, `probabilistic`. |
 | `--adapter <ADAPTER>` |  | LoRA adapter alias to benchmark. Omit to benchmark the base model |
 | `--prompt-len <PROMPT_LEN>` | `512` | Input lengths used to measure time to first token. Zero skips TTFT. Accepts comma-separated values for sweeps |
@@ -81,7 +88,7 @@ mistralrs bench [OPTIONS] [COMMAND]
 Auto-detect model type (recommended)
 
 ```
-mistralrs bench auto [OPTIONS] --model-id <MODEL_ID>
+mistralrs bench auto [OPTIONS] --model-id <MODEL_ID> [MAX_SEQ_LEN_ALIAS]
 ```
 
 | Option | Default | Description |
@@ -93,7 +100,7 @@ mistralrs bench auto [OPTIONS] --model-id <MODEL_ID>
 | `--hf-overrides <HF_OVERRIDES>` |  | Recursively merged JSON overrides for the Hugging Face model config |
 | `--max-model-len <MAX_MODEL_LEN>` |  | Runtime model context length |
 | `--format <FORMAT>` |  | Model format: plain (safetensors), GGUF, or GGML. Auto-detected from `-f` when not specified. Possible values: `plain`, `gguf`, `ggml`. |
-| `-f, --quantized-file <QUANTIZED_FILE>` |  | GGUF/GGML filename(s); the suffix selects the format (semicolon-separated for multiple) |
+| `-f, --quantized-file <QUANTIZED_FILE>` |  | GGUF/GGML filename(s); the suffix selects the format (semicolon-separated for multiple). Naming any one shard of a split GGUF expands to all siblings |
 | `--mmproj <MMPROJ>` |  | GGUF projector override; auto-selected when unambiguous (semicolon-separated for multiple) |
 | `--tok-model-id <TOK_MODEL_ID>` |  | Optional model ID overriding configuration, tokenizer, and processor assets for a quantized model |
 | `--gqa <GQA>` | `1` | GQA value for GGML models |
@@ -116,12 +123,19 @@ mistralrs bench auto [OPTIONS] --model-id <MODEL_ID>
 | `--cpu` | `false` | Force CPU-only execution |
 | `--device <DEVICE>` |  | Explicit device: "cpu", "cuda:<idx>", or "hip:<idx>". Omit to auto-select (native GPU serving this build, else CPU). The API qualifier is the vendor-API choice; the index is per-API |
 | `-n, --device-layers <DEVICE_LAYERS>` |  | Device layer mapping (format: ORD:NUM;... e.g., "0:10;1:20") Omit for automatic device mapping |
+| `--cpu-embeddings` | `false` | Keep the token embedding table in RAM (also MISTRALRS_CPU_EMBEDDINGS=1): the layers and the head stay on the GPU, decode graphs stay on. Automatic device mapping turns it on by itself when that is what lets every layer fit (MISTRALRS_CPU_EMBEDDINGS=0 stops it) |
+| `--cpu-moe` | `false` | Keep the routed experts of every MoE layer in RAM (also MISTRALRS_CPU_MOE=1): attention, norms, the router and shared experts stay on the GPU; only the hidden states of each MoE block and its top-k routing cross over. On ROCm, batches of at least 384 tokens (MISTRALRS_MOE_GPU_PREFILL_MIN_TOKENS, 0 turns it off) copy their routed GGUF experts to the GPU and run them there |
+| `--n-cpu-moe <N>` |  | Keep the routed experts of the last N layers in RAM (also MISTRALRS_N_CPU_MOE=N), the first layers keep theirs on the GPU. Automatic device mapping picks the smallest N by itself when that lets every layer fit (MISTRALRS_CPU_MOE=0 stops it) |
+| `--moe-hot-cache-mb <MB>` |  | VRAM in MB for a cache of the most-routed experts of the layers whose experts are in RAM (also MISTRALRS_MOE_HOT_CACHE_MB): those run on the GPU from copies of their GGUF blocks (BF16 copies for the types without a GPU MoE kernel), the others on the CPU. GGUF experts only, off by default. The cache is built at the first request, after the KV cache: it takes from the runtime reserve, keep it small |
+| `--no-kv-offload` | `false` | Keep the KV cache in RAM and run attention on the CPU next to it, so every weight can stay on the GPU (llama.cpp -nkvo). Only the query and the attention output cross the bus each layer; PagedAttention and decode graphs are off with it |
+| `--cpu-ple` | `false` | Keep the Qwen4-Exp PLE n-gram table in RAM (also MISTRALRS_CPU_PLE=1) instead of copying it to the GPU when it fits: its VRAM goes to the layers and the expert hot cache, and the few rows each step reads are gathered on the host |
 | `--topology <TOPOLOGY>` |  | Topology YAML file for device mapping |
 | `--hf-cache <HF_CACHE>` |  | Custom Hugging Face cache directory |
 | `--max-seq-len <MAX_SEQ_LEN>` | `4096` | Max sequence length for automatic device mapping |
 | `--max-batch-size <MAX_BATCH_SIZE>` | `1` | Max batch size for automatic device mapping |
 | `--paged-attn <MODE>` | `auto` | PagedAttention mode - auto: enabled on CUDA/ROCm, disabled on Metal/CPU (default) - on: force enable (fails if unsupported) - off: force disable. Possible values: `auto`, `on`, `off`. |
-| `--pa-context-len <CONTEXT_LEN>` |  | Allocate KV cache for this context length. If not specified, defaults to using 90% of available VRAM |
+| `--pa-context-len <CONTEXT_LEN>` |  | Allocate KV cache for this context length (total tokens the KV pool can hold). Overrides the model's native `max_seq_len` from GGUF metadata |
+| `<MAX_SEQ_LEN_ALIAS>` |  | Alias for `context_len` — matches the GGUF `max_seq_len` field name |
 | `--pa-memory-mb <MEMORY_MB>` |  | GPU memory to allocate in MBs (alternative to context-len) |
 | `--pa-memory-fraction <MEMORY_FRACTION>` |  | GPU memory utilization fraction 0.0-1.0 (alternative to context-len/memory-mb) |
 | `--pa-block-size <BLOCK_SIZE>` |  | Tokens per block (default: 32 on CUDA/ROCm) |
@@ -139,7 +153,7 @@ mistralrs bench auto [OPTIONS] --model-id <MODEL_ID>
 Text generation model with explicit configuration
 
 ```
-mistralrs bench text [OPTIONS] --model-id <MODEL_ID>
+mistralrs bench text [OPTIONS] --model-id <MODEL_ID> [MAX_SEQ_LEN_ALIAS]
 ```
 
 | Option | Default | Description |
@@ -151,7 +165,7 @@ mistralrs bench text [OPTIONS] --model-id <MODEL_ID>
 | `--hf-overrides <HF_OVERRIDES>` |  | Recursively merged JSON overrides for the Hugging Face model config |
 | `--max-model-len <MAX_MODEL_LEN>` |  | Runtime model context length |
 | `--format <FORMAT>` |  | Model format: plain (safetensors), GGUF, or GGML. Auto-detected from `-f` when not specified. Possible values: `plain`, `gguf`, `ggml`. |
-| `-f, --quantized-file <QUANTIZED_FILE>` |  | GGUF/GGML filename(s); the suffix selects the format (semicolon-separated for multiple) |
+| `-f, --quantized-file <QUANTIZED_FILE>` |  | GGUF/GGML filename(s); the suffix selects the format (semicolon-separated for multiple). Naming any one shard of a split GGUF expands to all siblings |
 | `--mmproj <MMPROJ>` |  | GGUF projector override; auto-selected when unambiguous (semicolon-separated for multiple) |
 | `--tok-model-id <TOK_MODEL_ID>` |  | Optional model ID overriding configuration, tokenizer, and processor assets for a quantized model |
 | `--gqa <GQA>` | `1` | GQA value for GGML models |
@@ -174,12 +188,19 @@ mistralrs bench text [OPTIONS] --model-id <MODEL_ID>
 | `--cpu` | `false` | Force CPU-only execution |
 | `--device <DEVICE>` |  | Explicit device: "cpu", "cuda:<idx>", or "hip:<idx>". Omit to auto-select (native GPU serving this build, else CPU). The API qualifier is the vendor-API choice; the index is per-API |
 | `-n, --device-layers <DEVICE_LAYERS>` |  | Device layer mapping (format: ORD:NUM;... e.g., "0:10;1:20") Omit for automatic device mapping |
+| `--cpu-embeddings` | `false` | Keep the token embedding table in RAM (also MISTRALRS_CPU_EMBEDDINGS=1): the layers and the head stay on the GPU, decode graphs stay on. Automatic device mapping turns it on by itself when that is what lets every layer fit (MISTRALRS_CPU_EMBEDDINGS=0 stops it) |
+| `--cpu-moe` | `false` | Keep the routed experts of every MoE layer in RAM (also MISTRALRS_CPU_MOE=1): attention, norms, the router and shared experts stay on the GPU; only the hidden states of each MoE block and its top-k routing cross over. On ROCm, batches of at least 384 tokens (MISTRALRS_MOE_GPU_PREFILL_MIN_TOKENS, 0 turns it off) copy their routed GGUF experts to the GPU and run them there |
+| `--n-cpu-moe <N>` |  | Keep the routed experts of the last N layers in RAM (also MISTRALRS_N_CPU_MOE=N), the first layers keep theirs on the GPU. Automatic device mapping picks the smallest N by itself when that lets every layer fit (MISTRALRS_CPU_MOE=0 stops it) |
+| `--moe-hot-cache-mb <MB>` |  | VRAM in MB for a cache of the most-routed experts of the layers whose experts are in RAM (also MISTRALRS_MOE_HOT_CACHE_MB): those run on the GPU from copies of their GGUF blocks (BF16 copies for the types without a GPU MoE kernel), the others on the CPU. GGUF experts only, off by default. The cache is built at the first request, after the KV cache: it takes from the runtime reserve, keep it small |
+| `--no-kv-offload` | `false` | Keep the KV cache in RAM and run attention on the CPU next to it, so every weight can stay on the GPU (llama.cpp -nkvo). Only the query and the attention output cross the bus each layer; PagedAttention and decode graphs are off with it |
+| `--cpu-ple` | `false` | Keep the Qwen4-Exp PLE n-gram table in RAM (also MISTRALRS_CPU_PLE=1) instead of copying it to the GPU when it fits: its VRAM goes to the layers and the expert hot cache, and the few rows each step reads are gathered on the host |
 | `--topology <TOPOLOGY>` |  | Topology YAML file for device mapping |
 | `--hf-cache <HF_CACHE>` |  | Custom Hugging Face cache directory |
 | `--max-seq-len <MAX_SEQ_LEN>` | `4096` | Max sequence length for automatic device mapping |
 | `--max-batch-size <MAX_BATCH_SIZE>` | `1` | Max batch size for automatic device mapping |
 | `--paged-attn <MODE>` | `auto` | PagedAttention mode - auto: enabled on CUDA/ROCm, disabled on Metal/CPU (default) - on: force enable (fails if unsupported) - off: force disable. Possible values: `auto`, `on`, `off`. |
-| `--pa-context-len <CONTEXT_LEN>` |  | Allocate KV cache for this context length. If not specified, defaults to using 90% of available VRAM |
+| `--pa-context-len <CONTEXT_LEN>` |  | Allocate KV cache for this context length (total tokens the KV pool can hold). Overrides the model's native `max_seq_len` from GGUF metadata |
+| `<MAX_SEQ_LEN_ALIAS>` |  | Alias for `context_len` — matches the GGUF `max_seq_len` field name |
 | `--pa-memory-mb <MEMORY_MB>` |  | GPU memory to allocate in MBs (alternative to context-len) |
 | `--pa-memory-fraction <MEMORY_FRACTION>` |  | GPU memory utilization fraction 0.0-1.0 (alternative to context-len/memory-mb) |
 | `--pa-block-size <BLOCK_SIZE>` |  | Tokens per block (default: 32 on CUDA/ROCm) |
@@ -193,7 +214,7 @@ mistralrs bench text [OPTIONS] --model-id <MODEL_ID>
 Multimodal model
 
 ```
-mistralrs bench multimodal [OPTIONS] --model-id <MODEL_ID>
+mistralrs bench multimodal [OPTIONS] --model-id <MODEL_ID> [MAX_SEQ_LEN_ALIAS]
 ```
 
 | Option | Default | Description |
@@ -205,7 +226,7 @@ mistralrs bench multimodal [OPTIONS] --model-id <MODEL_ID>
 | `--hf-overrides <HF_OVERRIDES>` |  | Recursively merged JSON overrides for the Hugging Face model config |
 | `--max-model-len <MAX_MODEL_LEN>` |  | Runtime model context length |
 | `--format <FORMAT>` |  | Model format: plain (safetensors), GGUF, or GGML. Auto-detected from `-f` when not specified. Possible values: `plain`, `gguf`, `ggml`. |
-| `-f, --quantized-file <QUANTIZED_FILE>` |  | GGUF/GGML filename(s); the suffix selects the format (semicolon-separated for multiple) |
+| `-f, --quantized-file <QUANTIZED_FILE>` |  | GGUF/GGML filename(s); the suffix selects the format (semicolon-separated for multiple). Naming any one shard of a split GGUF expands to all siblings |
 | `--mmproj <MMPROJ>` |  | GGUF projector override; auto-selected when unambiguous (semicolon-separated for multiple) |
 | `--tok-model-id <TOK_MODEL_ID>` |  | Optional model ID overriding configuration, tokenizer, and processor assets for a quantized model |
 | `--gqa <GQA>` | `1` | GQA value for GGML models |
@@ -223,12 +244,19 @@ mistralrs bench multimodal [OPTIONS] --model-id <MODEL_ID>
 | `--cpu` | `false` | Force CPU-only execution |
 | `--device <DEVICE>` |  | Explicit device: "cpu", "cuda:<idx>", or "hip:<idx>". Omit to auto-select (native GPU serving this build, else CPU). The API qualifier is the vendor-API choice; the index is per-API |
 | `-n, --device-layers <DEVICE_LAYERS>` |  | Device layer mapping (format: ORD:NUM;... e.g., "0:10;1:20") Omit for automatic device mapping |
+| `--cpu-embeddings` | `false` | Keep the token embedding table in RAM (also MISTRALRS_CPU_EMBEDDINGS=1): the layers and the head stay on the GPU, decode graphs stay on. Automatic device mapping turns it on by itself when that is what lets every layer fit (MISTRALRS_CPU_EMBEDDINGS=0 stops it) |
+| `--cpu-moe` | `false` | Keep the routed experts of every MoE layer in RAM (also MISTRALRS_CPU_MOE=1): attention, norms, the router and shared experts stay on the GPU; only the hidden states of each MoE block and its top-k routing cross over. On ROCm, batches of at least 384 tokens (MISTRALRS_MOE_GPU_PREFILL_MIN_TOKENS, 0 turns it off) copy their routed GGUF experts to the GPU and run them there |
+| `--n-cpu-moe <N>` |  | Keep the routed experts of the last N layers in RAM (also MISTRALRS_N_CPU_MOE=N), the first layers keep theirs on the GPU. Automatic device mapping picks the smallest N by itself when that lets every layer fit (MISTRALRS_CPU_MOE=0 stops it) |
+| `--moe-hot-cache-mb <MB>` |  | VRAM in MB for a cache of the most-routed experts of the layers whose experts are in RAM (also MISTRALRS_MOE_HOT_CACHE_MB): those run on the GPU from copies of their GGUF blocks (BF16 copies for the types without a GPU MoE kernel), the others on the CPU. GGUF experts only, off by default. The cache is built at the first request, after the KV cache: it takes from the runtime reserve, keep it small |
+| `--no-kv-offload` | `false` | Keep the KV cache in RAM and run attention on the CPU next to it, so every weight can stay on the GPU (llama.cpp -nkvo). Only the query and the attention output cross the bus each layer; PagedAttention and decode graphs are off with it |
+| `--cpu-ple` | `false` | Keep the Qwen4-Exp PLE n-gram table in RAM (also MISTRALRS_CPU_PLE=1) instead of copying it to the GPU when it fits: its VRAM goes to the layers and the expert hot cache, and the few rows each step reads are gathered on the host |
 | `--topology <TOPOLOGY>` |  | Topology YAML file for device mapping |
 | `--hf-cache <HF_CACHE>` |  | Custom Hugging Face cache directory |
 | `--max-seq-len <MAX_SEQ_LEN>` | `4096` | Max sequence length for automatic device mapping |
 | `--max-batch-size <MAX_BATCH_SIZE>` | `1` | Max batch size for automatic device mapping |
 | `--paged-attn <MODE>` | `auto` | PagedAttention mode - auto: enabled on CUDA/ROCm, disabled on Metal/CPU (default) - on: force enable (fails if unsupported) - off: force disable. Possible values: `auto`, `on`, `off`. |
-| `--pa-context-len <CONTEXT_LEN>` |  | Allocate KV cache for this context length. If not specified, defaults to using 90% of available VRAM |
+| `--pa-context-len <CONTEXT_LEN>` |  | Allocate KV cache for this context length (total tokens the KV pool can hold). Overrides the model's native `max_seq_len` from GGUF metadata |
+| `<MAX_SEQ_LEN_ALIAS>` |  | Alias for `context_len` — matches the GGUF `max_seq_len` field name |
 | `--pa-memory-mb <MEMORY_MB>` |  | GPU memory to allocate in MBs (alternative to context-len) |
 | `--pa-memory-fraction <MEMORY_FRACTION>` |  | GPU memory utilization fraction 0.0-1.0 (alternative to context-len/memory-mb) |
 | `--pa-block-size <BLOCK_SIZE>` |  | Tokens per block (default: 32 on CUDA/ROCm) |
@@ -260,6 +288,12 @@ mistralrs bench diffusion [OPTIONS] --model-id <MODEL_ID>
 | `--cpu` | `false` | Force CPU-only execution |
 | `--device <DEVICE>` |  | Explicit device: "cpu", "cuda:<idx>", or "hip:<idx>". Omit to auto-select (native GPU serving this build, else CPU). The API qualifier is the vendor-API choice; the index is per-API |
 | `-n, --device-layers <DEVICE_LAYERS>` |  | Device layer mapping (format: ORD:NUM;... e.g., "0:10;1:20") Omit for automatic device mapping |
+| `--cpu-embeddings` | `false` | Keep the token embedding table in RAM (also MISTRALRS_CPU_EMBEDDINGS=1): the layers and the head stay on the GPU, decode graphs stay on. Automatic device mapping turns it on by itself when that is what lets every layer fit (MISTRALRS_CPU_EMBEDDINGS=0 stops it) |
+| `--cpu-moe` | `false` | Keep the routed experts of every MoE layer in RAM (also MISTRALRS_CPU_MOE=1): attention, norms, the router and shared experts stay on the GPU; only the hidden states of each MoE block and its top-k routing cross over. On ROCm, batches of at least 384 tokens (MISTRALRS_MOE_GPU_PREFILL_MIN_TOKENS, 0 turns it off) copy their routed GGUF experts to the GPU and run them there |
+| `--n-cpu-moe <N>` |  | Keep the routed experts of the last N layers in RAM (also MISTRALRS_N_CPU_MOE=N), the first layers keep theirs on the GPU. Automatic device mapping picks the smallest N by itself when that lets every layer fit (MISTRALRS_CPU_MOE=0 stops it) |
+| `--moe-hot-cache-mb <MB>` |  | VRAM in MB for a cache of the most-routed experts of the layers whose experts are in RAM (also MISTRALRS_MOE_HOT_CACHE_MB): those run on the GPU from copies of their GGUF blocks (BF16 copies for the types without a GPU MoE kernel), the others on the CPU. GGUF experts only, off by default. The cache is built at the first request, after the KV cache: it takes from the runtime reserve, keep it small |
+| `--no-kv-offload` | `false` | Keep the KV cache in RAM and run attention on the CPU next to it, so every weight can stay on the GPU (llama.cpp -nkvo). Only the query and the attention output cross the bus each layer; PagedAttention and decode graphs are off with it |
+| `--cpu-ple` | `false` | Keep the Qwen4-Exp PLE n-gram table in RAM (also MISTRALRS_CPU_PLE=1) instead of copying it to the GPU when it fits: its VRAM goes to the layers and the expert hot cache, and the few rows each step reads are gathered on the host |
 | `--topology <TOPOLOGY>` |  | Topology YAML file for device mapping |
 | `--hf-cache <HF_CACHE>` |  | Custom Hugging Face cache directory |
 | `--max-seq-len <MAX_SEQ_LEN>` | `4096` | Max sequence length for automatic device mapping |
@@ -284,6 +318,12 @@ mistralrs bench speech [OPTIONS] --model-id <MODEL_ID>
 | `--cpu` | `false` | Force CPU-only execution |
 | `--device <DEVICE>` |  | Explicit device: "cpu", "cuda:<idx>", or "hip:<idx>". Omit to auto-select (native GPU serving this build, else CPU). The API qualifier is the vendor-API choice; the index is per-API |
 | `-n, --device-layers <DEVICE_LAYERS>` |  | Device layer mapping (format: ORD:NUM;... e.g., "0:10;1:20") Omit for automatic device mapping |
+| `--cpu-embeddings` | `false` | Keep the token embedding table in RAM (also MISTRALRS_CPU_EMBEDDINGS=1): the layers and the head stay on the GPU, decode graphs stay on. Automatic device mapping turns it on by itself when that is what lets every layer fit (MISTRALRS_CPU_EMBEDDINGS=0 stops it) |
+| `--cpu-moe` | `false` | Keep the routed experts of every MoE layer in RAM (also MISTRALRS_CPU_MOE=1): attention, norms, the router and shared experts stay on the GPU; only the hidden states of each MoE block and its top-k routing cross over. On ROCm, batches of at least 384 tokens (MISTRALRS_MOE_GPU_PREFILL_MIN_TOKENS, 0 turns it off) copy their routed GGUF experts to the GPU and run them there |
+| `--n-cpu-moe <N>` |  | Keep the routed experts of the last N layers in RAM (also MISTRALRS_N_CPU_MOE=N), the first layers keep theirs on the GPU. Automatic device mapping picks the smallest N by itself when that lets every layer fit (MISTRALRS_CPU_MOE=0 stops it) |
+| `--moe-hot-cache-mb <MB>` |  | VRAM in MB for a cache of the most-routed experts of the layers whose experts are in RAM (also MISTRALRS_MOE_HOT_CACHE_MB): those run on the GPU from copies of their GGUF blocks (BF16 copies for the types without a GPU MoE kernel), the others on the CPU. GGUF experts only, off by default. The cache is built at the first request, after the KV cache: it takes from the runtime reserve, keep it small |
+| `--no-kv-offload` | `false` | Keep the KV cache in RAM and run attention on the CPU next to it, so every weight can stay on the GPU (llama.cpp -nkvo). Only the query and the attention output cross the bus each layer; PagedAttention and decode graphs are off with it |
+| `--cpu-ple` | `false` | Keep the Qwen4-Exp PLE n-gram table in RAM (also MISTRALRS_CPU_PLE=1) instead of copying it to the GPU when it fits: its VRAM goes to the layers and the expert hot cache, and the few rows each step reads are gathered on the host |
 | `--topology <TOPOLOGY>` |  | Topology YAML file for device mapping |
 | `--hf-cache <HF_CACHE>` |  | Custom Hugging Face cache directory |
 | `--max-seq-len <MAX_SEQ_LEN>` | `4096` | Max sequence length for automatic device mapping |
@@ -294,7 +334,7 @@ mistralrs bench speech [OPTIONS] --model-id <MODEL_ID>
 Embedding model
 
 ```
-mistralrs bench embedding [OPTIONS] --model-id <MODEL_ID>
+mistralrs bench embedding [OPTIONS] --model-id <MODEL_ID> [MAX_SEQ_LEN_ALIAS]
 ```
 
 | Option | Default | Description |
@@ -306,7 +346,7 @@ mistralrs bench embedding [OPTIONS] --model-id <MODEL_ID>
 | `--hf-overrides <HF_OVERRIDES>` |  | Recursively merged JSON overrides for the Hugging Face model config |
 | `--max-model-len <MAX_MODEL_LEN>` |  | Runtime model context length |
 | `--format <FORMAT>` |  | Model format: plain (safetensors), GGUF, or GGML. Auto-detected from `-f` when not specified. Possible values: `plain`, `gguf`, `ggml`. |
-| `-f, --quantized-file <QUANTIZED_FILE>` |  | GGUF/GGML filename(s); the suffix selects the format (semicolon-separated for multiple) |
+| `-f, --quantized-file <QUANTIZED_FILE>` |  | GGUF/GGML filename(s); the suffix selects the format (semicolon-separated for multiple). Naming any one shard of a split GGUF expands to all siblings |
 | `--mmproj <MMPROJ>` |  | GGUF projector override; auto-selected when unambiguous (semicolon-separated for multiple) |
 | `--tok-model-id <TOK_MODEL_ID>` |  | Optional model ID overriding configuration, tokenizer, and processor assets for a quantized model |
 | `--gqa <GQA>` | `1` | GQA value for GGML models |
@@ -319,12 +359,19 @@ mistralrs bench embedding [OPTIONS] --model-id <MODEL_ID>
 | `--cpu` | `false` | Force CPU-only execution |
 | `--device <DEVICE>` |  | Explicit device: "cpu", "cuda:<idx>", or "hip:<idx>". Omit to auto-select (native GPU serving this build, else CPU). The API qualifier is the vendor-API choice; the index is per-API |
 | `-n, --device-layers <DEVICE_LAYERS>` |  | Device layer mapping (format: ORD:NUM;... e.g., "0:10;1:20") Omit for automatic device mapping |
+| `--cpu-embeddings` | `false` | Keep the token embedding table in RAM (also MISTRALRS_CPU_EMBEDDINGS=1): the layers and the head stay on the GPU, decode graphs stay on. Automatic device mapping turns it on by itself when that is what lets every layer fit (MISTRALRS_CPU_EMBEDDINGS=0 stops it) |
+| `--cpu-moe` | `false` | Keep the routed experts of every MoE layer in RAM (also MISTRALRS_CPU_MOE=1): attention, norms, the router and shared experts stay on the GPU; only the hidden states of each MoE block and its top-k routing cross over. On ROCm, batches of at least 384 tokens (MISTRALRS_MOE_GPU_PREFILL_MIN_TOKENS, 0 turns it off) copy their routed GGUF experts to the GPU and run them there |
+| `--n-cpu-moe <N>` |  | Keep the routed experts of the last N layers in RAM (also MISTRALRS_N_CPU_MOE=N), the first layers keep theirs on the GPU. Automatic device mapping picks the smallest N by itself when that lets every layer fit (MISTRALRS_CPU_MOE=0 stops it) |
+| `--moe-hot-cache-mb <MB>` |  | VRAM in MB for a cache of the most-routed experts of the layers whose experts are in RAM (also MISTRALRS_MOE_HOT_CACHE_MB): those run on the GPU from copies of their GGUF blocks (BF16 copies for the types without a GPU MoE kernel), the others on the CPU. GGUF experts only, off by default. The cache is built at the first request, after the KV cache: it takes from the runtime reserve, keep it small |
+| `--no-kv-offload` | `false` | Keep the KV cache in RAM and run attention on the CPU next to it, so every weight can stay on the GPU (llama.cpp -nkvo). Only the query and the attention output cross the bus each layer; PagedAttention and decode graphs are off with it |
+| `--cpu-ple` | `false` | Keep the Qwen4-Exp PLE n-gram table in RAM (also MISTRALRS_CPU_PLE=1) instead of copying it to the GPU when it fits: its VRAM goes to the layers and the expert hot cache, and the few rows each step reads are gathered on the host |
 | `--topology <TOPOLOGY>` |  | Topology YAML file for device mapping |
 | `--hf-cache <HF_CACHE>` |  | Custom Hugging Face cache directory |
 | `--max-seq-len <MAX_SEQ_LEN>` | `4096` | Max sequence length for automatic device mapping |
 | `--max-batch-size <MAX_BATCH_SIZE>` | `1` | Max batch size for automatic device mapping |
 | `--paged-attn <MODE>` | `auto` | PagedAttention mode - auto: enabled on CUDA/ROCm, disabled on Metal/CPU (default) - on: force enable (fails if unsupported) - off: force disable. Possible values: `auto`, `on`, `off`. |
-| `--pa-context-len <CONTEXT_LEN>` |  | Allocate KV cache for this context length. If not specified, defaults to using 90% of available VRAM |
+| `--pa-context-len <CONTEXT_LEN>` |  | Allocate KV cache for this context length (total tokens the KV pool can hold). Overrides the model's native `max_seq_len` from GGUF metadata |
+| `<MAX_SEQ_LEN_ALIAS>` |  | Alias for `context_len` — matches the GGUF `max_seq_len` field name |
 | `--pa-memory-mb <MEMORY_MB>` |  | GPU memory to allocate in MBs (alternative to context-len) |
 | `--pa-memory-fraction <MEMORY_FRACTION>` |  | GPU memory utilization fraction 0.0-1.0 (alternative to context-len/memory-mb) |
 | `--pa-block-size <BLOCK_SIZE>` |  | Tokens per block (default: 32 on CUDA/ROCm) |
@@ -338,7 +385,7 @@ mistralrs bench embedding [OPTIONS] --model-id <MODEL_ID>
 Reranker (cross-encoder) model, loaded from GGUF
 
 ```
-mistralrs bench reranker [OPTIONS] --model-id <MODEL_ID>
+mistralrs bench reranker [OPTIONS] --model-id <MODEL_ID> [MAX_SEQ_LEN_ALIAS]
 ```
 
 | Option | Default | Description |
@@ -350,19 +397,26 @@ mistralrs bench reranker [OPTIONS] --model-id <MODEL_ID>
 | `--hf-overrides <HF_OVERRIDES>` |  | Recursively merged JSON overrides for the Hugging Face model config |
 | `--max-model-len <MAX_MODEL_LEN>` |  | Runtime model context length |
 | `--format <FORMAT>` |  | Model format: plain (safetensors), GGUF, or GGML. Auto-detected from `-f` when not specified. Possible values: `plain`, `gguf`, `ggml`. |
-| `-f, --quantized-file <QUANTIZED_FILE>` |  | GGUF/GGML filename(s); the suffix selects the format (semicolon-separated for multiple) |
+| `-f, --quantized-file <QUANTIZED_FILE>` |  | GGUF/GGML filename(s); the suffix selects the format (semicolon-separated for multiple). Naming any one shard of a split GGUF expands to all siblings |
 | `--mmproj <MMPROJ>` |  | GGUF projector override; auto-selected when unambiguous (semicolon-separated for multiple) |
 | `--tok-model-id <TOK_MODEL_ID>` |  | Optional model ID overriding configuration, tokenizer, and processor assets for a quantized model |
 | `--gqa <GQA>` | `1` | GQA value for GGML models |
 | `--cpu` | `false` | Force CPU-only execution |
 | `--device <DEVICE>` |  | Explicit device: "cpu", "cuda:<idx>", or "hip:<idx>". Omit to auto-select (native GPU serving this build, else CPU). The API qualifier is the vendor-API choice; the index is per-API |
 | `-n, --device-layers <DEVICE_LAYERS>` |  | Device layer mapping (format: ORD:NUM;... e.g., "0:10;1:20") Omit for automatic device mapping |
+| `--cpu-embeddings` | `false` | Keep the token embedding table in RAM (also MISTRALRS_CPU_EMBEDDINGS=1): the layers and the head stay on the GPU, decode graphs stay on. Automatic device mapping turns it on by itself when that is what lets every layer fit (MISTRALRS_CPU_EMBEDDINGS=0 stops it) |
+| `--cpu-moe` | `false` | Keep the routed experts of every MoE layer in RAM (also MISTRALRS_CPU_MOE=1): attention, norms, the router and shared experts stay on the GPU; only the hidden states of each MoE block and its top-k routing cross over. On ROCm, batches of at least 384 tokens (MISTRALRS_MOE_GPU_PREFILL_MIN_TOKENS, 0 turns it off) copy their routed GGUF experts to the GPU and run them there |
+| `--n-cpu-moe <N>` |  | Keep the routed experts of the last N layers in RAM (also MISTRALRS_N_CPU_MOE=N), the first layers keep theirs on the GPU. Automatic device mapping picks the smallest N by itself when that lets every layer fit (MISTRALRS_CPU_MOE=0 stops it) |
+| `--moe-hot-cache-mb <MB>` |  | VRAM in MB for a cache of the most-routed experts of the layers whose experts are in RAM (also MISTRALRS_MOE_HOT_CACHE_MB): those run on the GPU from copies of their GGUF blocks (BF16 copies for the types without a GPU MoE kernel), the others on the CPU. GGUF experts only, off by default. The cache is built at the first request, after the KV cache: it takes from the runtime reserve, keep it small |
+| `--no-kv-offload` | `false` | Keep the KV cache in RAM and run attention on the CPU next to it, so every weight can stay on the GPU (llama.cpp -nkvo). Only the query and the attention output cross the bus each layer; PagedAttention and decode graphs are off with it |
+| `--cpu-ple` | `false` | Keep the Qwen4-Exp PLE n-gram table in RAM (also MISTRALRS_CPU_PLE=1) instead of copying it to the GPU when it fits: its VRAM goes to the layers and the expert hot cache, and the few rows each step reads are gathered on the host |
 | `--topology <TOPOLOGY>` |  | Topology YAML file for device mapping |
 | `--hf-cache <HF_CACHE>` |  | Custom Hugging Face cache directory |
 | `--max-seq-len <MAX_SEQ_LEN>` | `4096` | Max sequence length for automatic device mapping |
 | `--max-batch-size <MAX_BATCH_SIZE>` | `1` | Max batch size for automatic device mapping |
 | `--paged-attn <MODE>` | `auto` | PagedAttention mode - auto: enabled on CUDA/ROCm, disabled on Metal/CPU (default) - on: force enable (fails if unsupported) - off: force disable. Possible values: `auto`, `on`, `off`. |
-| `--pa-context-len <CONTEXT_LEN>` |  | Allocate KV cache for this context length. If not specified, defaults to using 90% of available VRAM |
+| `--pa-context-len <CONTEXT_LEN>` |  | Allocate KV cache for this context length (total tokens the KV pool can hold). Overrides the model's native `max_seq_len` from GGUF metadata |
+| `<MAX_SEQ_LEN_ALIAS>` |  | Alias for `context_len` — matches the GGUF `max_seq_len` field name |
 | `--pa-memory-mb <MEMORY_MB>` |  | GPU memory to allocate in MBs (alternative to context-len) |
 | `--pa-memory-fraction <MEMORY_FRACTION>` |  | GPU memory utilization fraction 0.0-1.0 (alternative to context-len/memory-mb) |
 | `--pa-block-size <BLOCK_SIZE>` |  | Tokens per block (default: 32 on CUDA/ROCm) |
