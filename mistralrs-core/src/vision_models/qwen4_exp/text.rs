@@ -33,6 +33,7 @@ use crate::{
     layers::{self, Qwen3VLRotaryEmbedding},
     moe::{MoEExperts, MoEExpertsConfig},
     paged_attention::{AttentionImplementation, ModelConfigMetadata},
+    phase_profile::{Phase, Timer},
     pipeline::{
         EitherCache, IsqModel, ModelForwardContext, NormalLoadingMetadata, RecurrentBatchKind,
     },
@@ -164,6 +165,9 @@ impl SparseMoeBlock {
     pub(super) fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         let (b_size, seq_len, hidden_dim) = xs.dims3()?;
         let xs_flat = xs.reshape(((), hidden_dim))?;
+        let moe_gpu = (!self.experts.hops_to_host(xs))
+            .then(|| Timer::gpu(Phase::MoeGpu, xs.device()))
+            .transpose()?;
         let router_logits = self.gate.forward(&xs_flat)?;
         let topk = crate::ops::moe_router_topk(
             &router_logits,
@@ -183,12 +187,17 @@ impl SparseMoeBlock {
             .experts
             .forward(xs, topk.values, &topk.indices)?
             .reshape((b_size, seq_len, hidden_dim))?;
+        if let Some(timer) = moe_gpu {
+            timer.stop()?;
+        }
+        let shared = Timer::gpu(Phase::SharedExpert, xs.device())?;
         let shared_gate = candle_nn::ops::sigmoid(&self.shared_expert_gate.forward(&xs_flat)?)?
             .reshape((b_size, seq_len, 1))?;
         let shared_out = self
             .shared_expert
             .forward(xs)?
             .broadcast_mul(&shared_gate)?;
+        shared.stop()?;
         y + shared_out
     }
 }
@@ -377,6 +386,15 @@ impl Qwen4ExpTextModel {
                 let device = mapper.device_for(layer_idx, false).unwrap_or(&real_device);
                 ple.make_table_resident(device)?;
             }
+        }
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        if crate::moe::cpu_moe_placed()
+            || layers
+                .iter()
+                .filter_map(|layer| layer.ple.as_ref())
+                .any(|ple| !ple.gathers_on_device())
+        {
+            crate::perf_flags::mark_hybrid_graph_model();
         }
         let mtp = mtp
             .then(|| {
@@ -921,6 +939,7 @@ impl Qwen4ExpTextModel {
                     })
                     .transpose()?;
                 let mut conv_inputs = None;
+                let ple_timer = Timer::gpu(Phase::Ple, res.device())?;
                 res = ple.forward(
                     &res,
                     &input_ids.to_device(res.device())?,
@@ -932,6 +951,7 @@ impl Qwen4ExpTextModel {
                     },
                     pre_state.as_ref().map(|_| &mut conv_inputs),
                 )?;
+                ple_timer.stop()?;
                 if let (Some((conv, history)), Some(conv_inputs)) = (pre_state, conv_inputs) {
                     let tokens = (input_ids.to_device(res.device())?.to_dtype(DType::F32)? + 1.0)?;
                     ple_stash = Some(PleStash {
@@ -950,6 +970,7 @@ impl Qwen4ExpTextModel {
             };
             let h = layer.attn_hc.mix(&xn)?;
             let inject = layer.attn_hc.inject(&xn)?;
+            let mixer_timer = Timer::gpu(Phase::Mixer, h.device())?;
             let out = match &layer.mixer {
                 Mixer::Attention(attn) => {
                     let Some(HybridLayerCache::Attention(kv_cache)) = hybrid_cache.get_mut(i)
@@ -1033,6 +1054,7 @@ impl Qwen4ExpTextModel {
                     out
                 }
             };
+            mixer_timer.stop()?;
             let (next_res, xn) = layer
                 .attn_hc
                 .combine(&res, &out, &inject, Some(&layer.mlp_hc))?;
@@ -1086,7 +1108,10 @@ impl Qwen4ExpTextModel {
         };
         let xn = ctx.logits(&xn)?;
         let xs = self.final_mixer.mix(&xn)?;
-        self.lm_head.forward(&xs)
+        let lm_head = Timer::gpu(Phase::LmHead, xs.device())?;
+        let logits = self.lm_head.forward(&xs)?;
+        lm_head.stop()?;
+        Ok(logits)
     }
 }
 

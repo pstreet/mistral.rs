@@ -20,7 +20,7 @@ mod streamed;
 #[cfg(all(test, feature = "rocm"))]
 mod test_support;
 
-use candle_core::{Device, Result, Tensor};
+use candle_core::{DType, Device, Result, Tensor};
 use mistralrs_quant::{
     IsqType, LoraExpertExecution, LoraExpertProjectionNames, LoraExpertSiteHandle,
     LoraExpertSiteSpec, LoraSiteKey, QuantizedConfig, Shard, ShardedVarBuilder, SumAllReduce,
@@ -28,6 +28,8 @@ use mistralrs_quant::{
 use std::sync::Arc;
 
 use crate::layers::Activation;
+use crate::phase_profile::{Phase, Timer};
+use crate::utils::pinned_staging::PinnedStaging;
 
 /// VRAM a hot cache leaves free when it is built: past the dedicated memory, WDDM (WSL2) spills
 /// allocations to shared host memory instead of failing them. With 2 GiB, the buffers and the decode
@@ -68,6 +70,8 @@ pub struct MoEExperts {
     // Hot-expert VRAM cache for split lanes, built lazily on the first forward
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     hot_cache: std::sync::OnceLock<Option<Arc<hot_cache::HotExpertCache>>>,
+    // Host memory of the split lane's copies, reused by every step
+    hop_staging: Arc<PinnedStaging>,
 }
 
 enum MoEExpertsBackendImpl {
@@ -289,6 +293,7 @@ impl MoEExperts {
             expert_hidden: cfg.hidden_size,
             #[cfg(any(feature = "cuda", feature = "rocm"))]
             hot_cache: std::sync::OnceLock::new(),
+            hop_staging: Arc::default(),
         }
     }
 
@@ -347,16 +352,36 @@ impl MoEExperts {
     pub fn forward(&self, xs: &Tensor, topk_weights: Tensor, topk_ids: &Tensor) -> Result<Tensor> {
         if let Some(lane) = self.split_lane(xs) {
             let lane = Arc::new(lane);
+            // The hot experts run on the device ahead of the hop, so a decode graph captures them
+            // and the hop only computes the pairs their mask leaves to the CPU.
+            let hot = lane.device_hot(xs, &topk_weights, topk_ids)?;
+            let mut inputs = vec![xs, &topk_weights, topk_ids];
+            if let Some((_, served)) = &hot {
+                inputs.push(served);
+            }
             #[cfg(any(feature = "cuda", feature = "rocm"))]
-            if let Some(ys) = crate::pipeline::graph_segments::split_capture(
+            let captured = crate::pipeline::graph_segments::split_capture(
                 lane.clone(),
-                &[xs, &topk_weights, topk_ids],
+                &inputs,
                 xs.shape(),
                 xs.dtype(),
-            )? {
-                return Ok(ys);
-            }
-            return lane.forward(xs, &topk_weights, topk_ids);
+            )?;
+            #[cfg(not(any(feature = "cuda", feature = "rocm")))]
+            let captured = None;
+            let cold = match captured {
+                Some(ys) => ys,
+                None => {
+                    let hop = Timer::host(Phase::Hop);
+                    let served = hot.as_ref().map(|(_, served)| served);
+                    let ys = lane.forward(xs, &topk_weights, topk_ids, served)?;
+                    hop.stop()?;
+                    ys
+                }
+            };
+            return match hot {
+                Some((ys, _)) => ys.reshape(xs.shape())? + cold,
+                None => Ok(cold),
+            };
         }
         let (batch_size, seq_len, hidden_dim) = xs.dims3()?;
         let shape = MoEForwardShape::new(batch_size, seq_len, hidden_dim);
@@ -416,6 +441,13 @@ impl MoEExperts {
         ys.reshape(forward.shape.output())
     }
 
+    /// Whether a forward on `xs` sends the routed experts' work to another device (the CPU hop).
+    pub fn hops_to_host(&self, xs: &Tensor) -> bool {
+        self.expert_device
+            .as_ref()
+            .is_some_and(|dev| !dev.same_device(xs.device()))
+    }
+
     fn forward_config(&self) -> MoEForwardConfig {
         MoEForwardConfig {
             num_experts: self.num_experts,
@@ -431,7 +463,10 @@ impl MoEExperts {
         let MoEExpertsBackendImpl::Fast(cold) = &self.backend else {
             return None;
         };
-        if expert_device.same_device(xs.device()) || self.world_size > 1 || self.lora_site.is_some()
+        if !expert_device.is_cpu()
+            || xs.device().is_cpu()
+            || self.world_size > 1
+            || self.lora_site.is_some()
         {
             return None;
         }
@@ -443,7 +478,7 @@ impl MoEExperts {
                 .is_some()
                 .then(|| self.hot_cache(xs))
                 .flatten(),
-            expert_device: expert_device.clone(),
+            staging: self.hop_staging.clone(),
             config: self.forward_config(),
         })
     }
@@ -474,13 +509,20 @@ impl MoEExperts {
         let MoEExpertsBackendImpl::Fast(fast) = &self.backend else {
             return None;
         };
-        let free = crate::MemoryUsage
-            .query(xs.device())
-            .map_or(0, |usage| usage.available());
-        let layer_bytes = budget.min(free.saturating_sub(HOT_CACHE_FREE_RESERVE_BYTES));
+        // Every layer cuts its share from the VRAM free when the first cache was built: cut from
+        // the VRAM left at their own build, the first layers took their whole share, the last none.
+        // shortcut: process-wide, a second model in the same server cuts from the same snapshot.
+        static FREE_AT_FIRST_BUILD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let free = *FREE_AT_FIRST_BUILD.get_or_init(|| {
+            crate::MemoryUsage
+                .query(xs.device())
+                .map_or(0, |usage| usage.available())
+        });
+        let layer_bytes =
+            crate::moe::fair_hot_layer_bytes(budget, free, HOT_CACHE_FREE_RESERVE_BYTES);
         if layer_bytes < budget {
             mistralrs_quant::log::once_log_info(format!(
-                "MoE expert hot cache capped by free VRAM: {} of {} MiB for a layer, {} MiB kept free",
+                "MoE expert hot cache capped by free VRAM: {} of {} MiB for each layer, {} MiB kept free",
                 layer_bytes >> 20,
                 budget >> 20,
                 HOT_CACHE_FREE_RESERVE_BYTES >> 20
@@ -521,63 +563,251 @@ struct SplitLane {
     cold: FastExpertsWeights,
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     hot: Option<Arc<hot_cache::HotExpertCache>>,
-    expert_device: Device,
+    staging: Arc<PinnedStaging>,
     config: MoEForwardConfig,
 }
 
+/// The routing and the hidden states of a hop, read on the host.
+struct HostHop {
+    xs: Tensor,
+    ids: Vec<u32>,
+    weights: Vec<f32>,
+    topk: usize,
+}
+
+impl HostHop {
+    fn pick(&self, pairs: &[u32]) -> (Vec<u32>, Vec<f32>) {
+        pairs
+            .iter()
+            .map(|&p| (self.ids[p as usize], self.weights[p as usize]))
+            .unzip()
+    }
+}
+
 impl SplitLane {
-    fn forward(&self, xs: &Tensor, topk_weights: &Tensor, topk_ids: &Tensor) -> Result<Tensor> {
+    /// Whether the whole block streams its RAM experts to the GPU (long prefills).
+    fn streams(&self, shape: MoEForwardShape) -> bool {
+        #[cfg(feature = "rocm")]
+        return crate::moe::cpu_moe::gpu_prefill_min_tokens()
+            .is_some_and(|min| shape.num_tokens >= min);
+        #[cfg(not(feature = "rocm"))]
+        {
+            let _ = shape;
+            false
+        }
+    }
+
+    /// The hot experts' weighted sum and the mask of the pairs they served, run on the device for
+    /// decode steps; None for prefills (the grouped MMQ path mishandles the masked pairs) and when
+    /// the slots are not readable from the device.
+    fn device_hot(
+        &self,
+        xs: &Tensor,
+        topk_weights: &Tensor,
+        topk_ids: &Tensor,
+    ) -> Result<Option<(Tensor, Tensor)>> {
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        if let Some(cache) = &self.hot {
+            let (batch_size, seq_len, hidden_dim) = xs.dims3()?;
+            let shape = MoEForwardShape::new(batch_size, seq_len, hidden_dim);
+            if !shape.phase.is_prefill() {
+                let xs_flat = xs.reshape(shape.flat())?;
+                return cache.device_hot(&xs_flat, topk_ids, topk_weights, self.config.act);
+            }
+        }
+        let _ = (xs, topk_weights, topk_ids);
+        Ok(None)
+    }
+
+    /// The block's output for the pairs `served` (the device-side hot mask) leaves to the CPU, or
+    /// for every pair when None.
+    fn forward(
+        &self,
+        xs: &Tensor,
+        topk_weights: &Tensor,
+        topk_ids: &Tensor,
+        served: Option<&Tensor>,
+    ) -> Result<Tensor> {
         let (batch_size, seq_len, hidden_dim) = xs.dims3()?;
         let shape = MoEForwardShape::new(batch_size, seq_len, hidden_dim);
         #[cfg(feature = "rocm")]
-        if crate::moe::cpu_moe::gpu_prefill_min_tokens().is_some_and(|min| shape.num_tokens >= min)
-        {
+        if served.is_none() && self.streams(shape) {
             if let Some(ys) =
                 streamed::forward(&self.cold, xs, topk_weights, topk_ids, self.config)?
             {
                 return Ok(ys);
             }
         }
+        let xs_flat = xs.reshape(shape.flat())?.contiguous()?;
+        // The routing and the hidden states come down in one synchronized batch, before any hot
+        // expert is enqueued: the CPU then runs its experts while the GPU runs the hot ones.
+        let d2h = Timer::host(Phase::HopD2h);
+        let ids = topk_ids.flatten_all()?.to_dtype(DType::U32)?;
+        let weights = topk_weights.flatten_all()?.to_dtype(DType::F32)?;
+        let served = served.map(Tensor::flatten_all).transpose()?;
+        let mut parts = vec![&ids, &weights, &xs_flat];
+        parts.extend(served.as_ref());
+        let down = self.staging.download(&parts)?;
+        let host = HostHop {
+            ids: down[0].to_vec1()?,
+            weights: down[1].to_vec1()?,
+            xs: down[2].clone(),
+            topk: topk_ids.dim(1)?,
+        };
+        let served: Option<Vec<f32>> = down.get(3).map(Tensor::to_vec1).transpose()?;
+        d2h.stop()?;
+        let hot_launch = Timer::host(Phase::HopHot);
+        // None leaves every pair to the CPU.
         #[cfg(any(feature = "cuda", feature = "rocm"))]
-        if let Some(hot) = &self.hot {
-            let xs_flat = xs.reshape(shape.flat())?;
-            if let Some(ys) = hot.try_forward_split(hot_cache::HotForward {
-                xs,
-                xs_flat: &xs_flat,
-                topk_weights,
-                topk_ids,
-                cold: &self.cold,
-                config: self.config,
-                shape,
-            })? {
-                return ys.reshape(shape.output());
+        let (hot, cold) = match (&self.hot, served) {
+            (Some(cache), Some(served)) => {
+                let cold: Vec<u32> = (0..served.len() as u32)
+                    .filter(|&pair| served[pair as usize] == 0.0)
+                    .collect();
+                crate::moe::cpu_moe::record_hot_cache_pairs(
+                    served.len() - cold.len(),
+                    served.len(),
+                );
+                cache.route(host.ids.clone());
+                (None, Some(cold))
             }
-        }
-        let host_xs = xs.to_device(&self.expert_device)?;
-        let host_flat = host_xs.reshape(shape.flat())?;
+            (Some(cache), None) => {
+                let (rows, cold) = cache.launch_hot(hot_cache::HotStep {
+                    xs_flat: &xs_flat,
+                    staging: &self.staging,
+                    ids: &host.ids,
+                    weights: &host.weights,
+                    topk: host.topk,
+                    prefill: shape.phase.is_prefill(),
+                    act: self.config.act,
+                })?;
+                (rows, Some(cold))
+            }
+            (None, _) => (None, None),
+        };
+        #[cfg(not(any(feature = "cuda", feature = "rocm")))]
+        let (hot, cold): (Option<(Tensor, Tensor)>, Option<Vec<u32>>) = {
+            let _ = served;
+            (None, None)
+        };
+        hot_launch.stop()?;
+        let cpu = Timer::host(Phase::HopCpu);
+        let cold = match cold {
+            Some(pairs) if pairs.is_empty() => None,
+            pairs => Some(self.cold_rows(&host, pairs.as_deref(), shape)?),
+        };
+        cpu.stop()?;
+        crate::phase_profile::drain(Phase::HopHotWait, xs.device())?;
+        let h2d = Timer::host(Phase::HopH2d);
+        let cold = cold
+            .map(|rows| self.staging.upload(&rows, xs.device()))
+            .transpose()?;
+        let ys = match (hot, cold) {
+            (Some((idx, rows)), Some(cold)) => cold.index_add(&idx, &rows, 0)?,
+            (Some((idx, rows)), None) => {
+                Tensor::zeros((shape.num_tokens, hidden_dim), xs.dtype(), xs.device())?
+                    .index_add(&idx, &rows, 0)?
+            }
+            (None, Some(cold)) => cold,
+            // The device served every pair.
+            (None, None) => Tensor::zeros((shape.num_tokens, hidden_dim), xs.dtype(), xs.device())?,
+        };
+        h2d.stop()?;
+        crate::phase_profile::drain(Phase::HopH2d, xs.device())?;
+        ys.reshape(shape.output())
+    }
+
+    /// The CPU experts' output of `pairs` (every pair when None) summed per token, as
+    /// `[tokens, hidden]` in the dtype of xs.
+    fn cold_rows(
+        &self,
+        host: &HostHop,
+        pairs: Option<&[u32]>,
+        shape: MoEForwardShape,
+    ) -> Result<Tensor> {
+        let tokens = shape.num_tokens;
+        // Token-major whenever each token keeps the same number of CPU experts: one activation
+        // row per token, its experts summed by the backend.
+        let (ids, weights, k) = match pairs {
+            None => (host.ids.clone(), host.weights.clone(), host.topk),
+            Some(pairs) if tokens == 1 => {
+                let (ids, weights) = host.pick(pairs);
+                (ids, weights, pairs.len())
+            }
+            Some(pairs) => return self.cold_pair_rows(host, pairs, shape),
+        };
+        let ids = Tensor::from_vec(ids, (tokens, k), &Device::Cpu)?;
+        let weights = Tensor::from_vec(weights, (tokens, k), &Device::Cpu)?;
+        self.run_cold(&host.xs, &ids, &weights)
+    }
+
+    /// The CPU experts' output when the hot pairs leave the tokens of a prefill different counts
+    /// of CPU experts: one row per pair, summed back per token in F32.
+    fn cold_pair_rows(
+        &self,
+        host: &HostHop,
+        pairs: &[u32],
+        shape: MoEForwardShape,
+    ) -> Result<Tensor> {
+        let n = pairs.len();
+        let tokens: Vec<u32> = pairs.iter().map(|&p| p / host.topk as u32).collect();
+        let tokens = Tensor::from_vec(tokens, n, &Device::Cpu)?;
+        let (ids, weights) = host.pick(pairs);
+        let rows = self.run_cold(
+            &host.xs.index_select(&tokens, 0)?,
+            &Tensor::from_vec(ids, (n, 1), &Device::Cpu)?,
+            &Tensor::from_vec(weights, (n, 1), &Device::Cpu)?,
+        )?;
+        Tensor::zeros(
+            (shape.num_tokens, shape.hidden_dim),
+            DType::F32,
+            &Device::Cpu,
+        )?
+        .index_add(&tokens, &rows.to_dtype(DType::F32)?, 0)?
+        .to_dtype(host.xs.dtype())
+    }
+
+    /// `xs` `[rows, hidden]` through the CPU experts `ids` `[rows, k]`, weighted and summed per row.
+    fn run_cold(&self, xs: &Tensor, ids: &Tensor, weights: &Tensor) -> Result<Tensor> {
+        let (rows, k) = ids.dims2()?;
+        let hidden = xs.dim(1)?;
+        let shape = MoEForwardShape::new(rows, 1, hidden);
+        let xs3 = xs.reshape(shape.output())?;
         let forward = MoEForward {
-            xs: &host_xs,
-            xs_flat: &host_flat,
-            topk_weights: &topk_weights.to_device(&self.expert_device)?,
-            topk_ids: &topk_ids.to_device(&self.expert_device)?,
+            xs: &xs3,
+            xs_flat: xs,
+            topk_weights: weights,
+            topk_ids: ids,
             original_dtype: xs.dtype(),
             shape,
             lora: None,
         };
+        let config = MoEForwardConfig {
+            num_experts_per_tok: k,
+            ..self.config
+        };
         self.cold
-            .forward_impl(&forward, self.config)
+            .forward_impl(&forward, config)
             .map_err(|err| err.context("moe experts forward"))?
-            .to_device(xs.device())?
-            .reshape(shape.output())
+            .reshape((rows, hidden))
     }
 }
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 impl crate::pipeline::graph_segments::HostBoundary for SplitLane {
     fn run(&self, inputs: &[Tensor]) -> Result<Tensor> {
-        let [xs, topk_weights, topk_ids] = inputs else {
-            candle_core::bail!("a MoE host boundary takes xs, topk weights and topk ids");
-        };
-        self.forward(xs, topk_weights, topk_ids)
+        match inputs {
+            [xs, topk_weights, topk_ids] => self.forward(xs, topk_weights, topk_ids, None),
+            [xs, topk_weights, topk_ids, served] => {
+                self.forward(xs, topk_weights, topk_ids, Some(served))
+            }
+            _ => candle_core::bail!(
+                "a MoE host boundary takes xs, topk weights and ids, and the served mask"
+            ),
+        }
+    }
+
+    fn phase(&self) -> crate::phase_profile::Phase {
+        crate::phase_profile::Phase::Hop
     }
 }

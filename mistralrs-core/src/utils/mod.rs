@@ -4,6 +4,7 @@ pub(crate) mod gguf_metadata;
 pub(crate) mod memory_usage;
 pub(crate) mod model_config;
 pub(crate) mod normal;
+pub(crate) mod pinned_staging;
 pub(crate) mod progress;
 pub(crate) mod step_sentinel;
 pub(crate) mod tiktoken;

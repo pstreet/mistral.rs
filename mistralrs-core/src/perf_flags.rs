@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 const CUDA_GRAPHS_ENV: &str = "MISTRALRS_CUDA_GRAPHS";
@@ -9,6 +10,9 @@ static CUDA_GRAPHS_ENABLED: OnceLock<bool> = OnceLock::new();
 static CUDA_GRAPHS_HIP_SOLO_ENABLED: OnceLock<bool> = OnceLock::new();
 static CUDA_GRAPHS_HIP_UNGATED: OnceLock<bool> = OnceLock::new();
 static FLASHINFER_DECODE_ENABLED: OnceLock<bool> = OnceLock::new();
+// Both set before the first graph decision; together they turn decode graphs on by default.
+static HYBRID_GRAPH_MODEL: AtomicBool = AtomicBool::new(false);
+static SOLO_SERVING: AtomicBool = AtomicBool::new(false);
 
 fn env_flag(name: &str, default: bool) -> bool {
     std::env::var(name)
@@ -24,10 +28,25 @@ fn env_flag(name: &str, default: bool) -> bool {
         .unwrap_or(default)
 }
 
+/// A loaded model decodes with host hops (Qwen4-Exp with --n-cpu-moe or --cpu-ple): segmented
+/// graphs replay the device work between them, about 3x faster than eager steps.
+pub(crate) fn mark_hybrid_graph_model() {
+    HYBRID_GRAPH_MODEL.store(true, Ordering::Relaxed);
+}
+
+/// The engine serves one sequence at a time, so every replay passes the HIP solo gate.
+pub(crate) fn set_solo_serving(solo: bool) {
+    SOLO_SERVING.store(solo, Ordering::Relaxed);
+}
+
 pub(crate) fn cuda_graphs_enabled() -> bool {
-    // Default-off per the measured prod posture (2026-11-06): no decode win
-    // at agentic depths, mixed-phase replay corrupts on this ROCm runtime.
-    *CUDA_GRAPHS_ENABLED.get_or_init(|| env_flag(CUDA_GRAPHS_ENV, false))
+    // Default-off per the measured prod posture (2026-11-06): no decode win at agentic depths,
+    // mixed-phase replay corrupts on this ROCm runtime. Hybrid solo serving is the exception.
+    *CUDA_GRAPHS_ENABLED.get_or_init(|| {
+        let hybrid_solo =
+            HYBRID_GRAPH_MODEL.load(Ordering::Relaxed) && SOLO_SERVING.load(Ordering::Relaxed);
+        env_flag(CUDA_GRAPHS_ENV, hybrid_solo)
+    })
 }
 
 /// HIP decode graphs replay only on solo decode steps; on this runtime replay

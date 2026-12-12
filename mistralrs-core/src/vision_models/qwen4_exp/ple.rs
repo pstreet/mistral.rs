@@ -239,6 +239,8 @@ struct PleTable {
     device_index: Option<(Tensor, Tensor)>,
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     resident: Option<ResidentTable>,
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    staging: crate::utils::pinned_staging::PinnedStaging,
 }
 
 /// Device copy of the table in a gather-kernel format so decode never faults on host pages.
@@ -330,6 +332,8 @@ impl PleTable {
             device_index: None,
             #[cfg(any(feature = "cuda", feature = "rocm"))]
             resident: None,
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
+            staging: Default::default(),
         };
         // Unified-memory CUDA devices read the mapped table in place; HIP builds copy it or gather rows.
         #[cfg(feature = "cuda")]
@@ -382,6 +386,8 @@ impl PleTable {
             device_index: None,
             #[cfg(any(feature = "cuda", feature = "rocm"))]
             resident: None,
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
+            staging: Default::default(),
         })
     }
 
@@ -582,19 +588,22 @@ impl PleTable {
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn gather_device_rows(&self, rows: &Tensor, dtype: DType) -> Result<Tensor> {
         let (tokens, heads) = rows.dims2()?;
-        let ids = rows
-            .flatten_all()?
+        let ids = self
+            .staging
+            .download(&[&rows.flatten_all()?.contiguous()?])?[0]
             .to_vec1::<i64>()?
             .into_iter()
             .map(|row| row as u64)
             .collect::<Vec<_>>();
-        self.gather_host(&ids, rows.device())?
+        let emb = self.gather_host(&ids)?;
+        self.staging
+            .upload(&emb, rows.device())?
             .reshape((tokens, heads * self.head_dim))?
             .to_dtype(dtype)
     }
 
-    /// Host gather of `rows` into a `[rows.len(), head_dim]` tensor on `device`.
-    fn gather_host(&self, rows: &[u64], device: &Device) -> Result<Tensor> {
+    /// Host gather of `rows` into a `[rows.len(), head_dim]` CPU tensor.
+    fn gather_host(&self, rows: &[u64]) -> Result<Tensor> {
         let outside = |row: u64| {
             candle_core::Error::msg(format!("PLE row {row} is outside the n-gram table"))
         };
@@ -618,8 +627,7 @@ impl PleTable {
                         .ok_or_else(|| outside(row))?;
                     dst.copy_from_slice(src);
                 }
-                Tensor::from_raw_buffer(&data, *dtype, &[rows.len(), self.head_dim], &Device::Cpu)?
-                    .to_device(device)
+                Tensor::from_raw_buffer(&data, *dtype, &[rows.len(), self.head_dim], &Device::Cpu)
             }
             TableSource::Gguf { archive, .. } => {
                 let row_bytes = iq4_nl_row_bytes(self.head_dim);
@@ -633,7 +641,7 @@ impl PleTable {
                         .ok_or_else(|| outside(row))?;
                     dequantize_iq4_nl_row(src, dst);
                 }
-                Tensor::from_vec(out, (rows.len(), self.head_dim), device)
+                Tensor::from_vec(out, (rows.len(), self.head_dim), &Device::Cpu)
             }
         }
     }
@@ -651,6 +659,10 @@ struct HostRowGather {
 impl crate::pipeline::graph_segments::HostBoundary for HostRowGather {
     fn run(&self, inputs: &[Tensor]) -> Result<Tensor> {
         self.table.gather_device_rows(&inputs[0], self.dtype)
+    }
+
+    fn phase(&self) -> crate::phase_profile::Phase {
+        crate::phase_profile::Phase::Ple
     }
 }
 
@@ -1046,7 +1058,10 @@ impl PleLayer {
             let row = Tensor::from_vec(tail, (1, context), state.history.device())?;
             state.history.slice_set(&row, 0, slots[seq] as usize)?;
         }
-        let emb = self.table.gather_host(&rows, state.conv.device())?;
+        let emb = self
+            .table
+            .gather_host(&rows)?
+            .to_device(state.conv.device())?;
         emb.reshape((n_tokens, heads * self.table.head_dim))
     }
 

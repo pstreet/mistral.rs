@@ -669,6 +669,7 @@ impl Engine {
         #[cfg(any(feature = "cuda", feature = "rocm"))]
         let cuda_decode_enabled =
             has_paged_attention && get_mut_arcmutex!(pipeline).device().is_cuda();
+        crate::perf_flags::set_solo_serving(max_active_sequences == 1);
         let graph_precapture_ctx = if no_kv_cache {
             None
         } else {
@@ -2218,6 +2219,11 @@ impl Engine {
                                 step_exec_time.as_secs_f64() * 1000.0,
                             );
                         }
+                        crate::phase_profile::end_step(
+                            !is_prompt,
+                            scheduled_token_counts.iter().sum(),
+                            step_exec_time,
+                        );
 
                         for ((seq, before), scheduled) in guards_mut
                             .iter_mut()

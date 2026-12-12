@@ -169,6 +169,7 @@ pub use kv_cache::{no_kv_offload, set_no_kv_offload};
 pub use moe::{cpu_moe_layers, set_cpu_moe_layers, set_expert_hot_cache_bytes, CPU_MOE_ALL_LAYERS};
 pub use vision_models::qwen4_exp::set_cpu_ple;
 mod perf_flags;
+mod phase_profile;
 mod pipeline;
 pub use pipeline::set_override_prefill_chunk_size;
 mod prefix_cacher;

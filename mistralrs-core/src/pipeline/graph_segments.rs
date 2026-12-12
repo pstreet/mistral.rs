@@ -12,6 +12,7 @@ use candle_core::{DType, Result, Shape, Tensor};
 use super::cuda_graph::CudaGraphHandle;
 #[cfg(all(feature = "rocm", not(feature = "cuda")))]
 use super::graph_role::GraphStream;
+use crate::phase_profile::{Phase, Timer};
 #[cfg(all(feature = "rocm", not(feature = "cuda")))]
 use candle_core::role::backend::cudarc::driver::CudaSlice as ArenaSlice;
 
@@ -19,6 +20,8 @@ use candle_core::role::backend::cudarc::driver::CudaSlice as ArenaSlice;
 /// tensors the earlier graph produced; the result feeds the next graph.
 pub(crate) trait HostBoundary: Send + Sync {
     fn run(&self, inputs: &[Tensor]) -> Result<Tensor>;
+    /// The profile phase a replay counts this boundary in.
+    fn phase(&self) -> Phase;
 }
 
 /// A captured graph and the host work that follows it.
@@ -33,13 +36,18 @@ pub(crate) struct GraphSegment {
 
 impl GraphSegment {
     pub(crate) fn launch(&self) -> Result<()> {
+        let launch = Timer::host(Phase::GraphLaunch);
         self.graph.launch()?;
+        launch.stop()?;
+        crate::phase_profile::drain(Phase::SegmentDrain, self.output.device())?;
+        let hop = Timer::host(self.boundary.phase());
         let ys = self.boundary.run(&self.inputs)?;
         let ys = ys
             .to_dtype(self.output.dtype())?
             .reshape(self.output.shape())?
             .contiguous()?;
-        self.output.slice_set(&ys, 0, 0)
+        self.output.slice_set(&ys, 0, 0)?;
+        hop.stop()
     }
 }
 

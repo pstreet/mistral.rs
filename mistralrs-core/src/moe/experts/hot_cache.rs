@@ -8,10 +8,16 @@ use candle_core::{DType, Device, Result, Tensor};
 
 use mistralrs_quant::QuantMethod;
 
-use super::backends::FastExpertsWeights;
-use super::forward::{MoEForward, MoEForwardConfig, MoEForwardShape};
+use crate::layers::Activation;
 
 const HOT_ADMISSION_USES: u32 = 2;
+// Fills one layer's step may start: each queues an expert upload on the serving stream.
+const HOT_FILLS_PER_STEP: usize = 4;
+// Routing counts halve every this many steps of a layer, so admissions weigh recent use.
+const HOT_COUNT_HALF_LIFE_STEPS: u64 = 32;
+// The remap values a fill uploads (unmapped 0.0, slot id, mapped 1.0), after the expert blocks.
+#[cfg(feature = "rocm")]
+const REMAP_VALUES_BYTES: usize = 16;
 
 /// MoE blocks served (at least partly) from the hot slots, for the parity test.
 #[cfg(test)]
@@ -38,6 +44,7 @@ struct HotState {
     last_used: Vec<u64>,
     use_count: Vec<u32>,
     tick: u64,
+    routed_steps: u64,
 }
 
 impl HotState {
@@ -64,52 +71,176 @@ enum SlotStore {
 struct QuantizedSlots {
     set: SlotSet,
     sources: [Arc<QTensor>; 3],
+    remap: SlotRemap,
+}
+
+/// Which slot holds each expert, on the device for the decode graphs: `slot[e]` is the slot of
+/// expert e and `hot[e]` is 1.0 while that slot holds it, 0.0 otherwise.
+#[cfg(feature = "rocm")]
+struct SlotRemap {
+    slot: Tensor,
+    hot: Tensor,
+}
+
+#[cfg(feature = "rocm")]
+impl SlotRemap {
+    fn new(experts: usize, device: &Device) -> Result<Self> {
+        Ok(Self {
+            slot: Tensor::zeros(experts, DType::U32, device)?,
+            hot: Tensor::zeros(experts, DType::F32, device)?,
+        })
+    }
+
+    /// Enqueues on `stream` the copy of the 4 bytes at `src` into entry `index` of `table`.
+    ///
+    /// # Safety
+    /// `src` must stay valid until the copy completes.
+    unsafe fn set(
+        table: &Tensor,
+        index: usize,
+        src: *const u8,
+        stream: &candle_core::hip_backend::cudarc::driver::CudaStream,
+    ) -> Result<()> {
+        use candle_core::hip_backend::cudarc::driver::{sys, DevicePtr};
+
+        let (storage, layout) = table.storage_and_layout();
+        let candle_core::Storage::Hip(dst) = &*storage else {
+            candle_core::bail!("the slot remap table must live on the GPU");
+        };
+        let base = match table.dtype() {
+            DType::U32 => dst.as_cuda_slice::<u32>()?.device_ptr(stream).0,
+            DType::F32 => dst.as_cuda_slice::<f32>()?.device_ptr(stream).0,
+            other => candle_core::bail!("slot remap entries are 4 bytes, not {other:?}"),
+        };
+        let code = sys::hipMemcpyAsync(
+            (base + ((layout.start_offset() + index) * 4) as u64) as *mut std::ffi::c_void,
+            src.cast(),
+            4,
+            sys::CU_MEMCPY_HOST_TO_DEVICE,
+            stream.cu_stream(),
+        );
+        if code != 0 {
+            candle_core::bail!("slot remap update failed with HIP code {code}");
+        }
+        Ok(())
+    }
+}
+
+/// Page-locked copy of one expert's blocks, reused by every fill of the cache worker.
+#[cfg(feature = "rocm")]
+struct FillStaging {
+    buf: candle_core::hip_backend::cudarc::driver::PinnedHostSlice<u8>,
+    ptr: *mut u8,
+    // Recorded after the uploads from `buf`; waited for before the next fill writes into it.
+    uploaded: Option<candle_core::hip_backend::cudarc::driver::CudaEvent>,
+}
+
+#[cfg(feature = "rocm")]
+thread_local! {
+    static FILL_STAGING: std::cell::RefCell<Option<FillStaging>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(feature = "rocm")]
 impl QuantizedSlots {
-    /// The expert's blocks of each projection in fresh VRAM buffers: the upload runs before the
-    /// state lock is taken, so a pageable host copy never stalls serving.
-    fn stage(&self, expert: usize, device: &Device) -> Result<Vec<Tensor>> {
-        self.sources
-            .iter()
-            .zip(&self.set.stacks)
-            .map(|(source, stack)| {
-                let data = source.data()?;
-                let start = expert * stack.expert_bytes;
-                Tensor::from_slice(
-                    &data[start..start + stack.expert_bytes],
+    /// Copies the expert's blocks of each projection into the worker's page-locked buffer, off the
+    /// state lock: the reads of a cold mmap page never stall serving.
+    fn stage(
+        &self,
+        expert: usize,
+        device: &Device,
+        staging: &mut Option<FillStaging>,
+    ) -> Result<()> {
+        let bytes = self.remap_values_offset() + REMAP_VALUES_BYTES;
+        if let Some(uploaded) = staging.as_mut().and_then(|s| s.uploaded.take()) {
+            uploaded.synchronize().map_err(candle_core::Error::wrap)?;
+        }
+        if staging.as_ref().is_none_or(|s| s.buf.len() < bytes) {
+            let stream = device.as_hip_device()?.cuda_stream();
+            let mut buf = unsafe { stream.context().alloc_pinned_cached::<u8>(bytes) }
+                .map_err(candle_core::Error::wrap)?;
+            let ptr = buf.as_mut_ptr().map_err(candle_core::Error::wrap)?;
+            *staging = Some(FillStaging {
+                buf,
+                ptr,
+                uploaded: None,
+            });
+        }
+        let staging = staging.as_mut().expect("allocated above");
+        let mut offset = 0;
+        for (source, stack) in self.sources.iter().zip(&self.set.stacks) {
+            let data = source.data()?;
+            let start = expert * stack.expert_bytes;
+            // SAFETY: the buffer holds every projection of one expert and no upload reads it.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    data[start..start + stack.expert_bytes].as_ptr(),
+                    staging.ptr.add(offset),
                     stack.expert_bytes,
-                    device,
-                )
-            })
-            .collect()
+                );
+            }
+            offset += stack.expert_bytes;
+        }
+        Ok(())
     }
 
-    /// Enqueues the device copies of a staged expert into `slot` on the serving stream.
-    fn write(&self, slot: usize, staged: &[Tensor]) -> Result<()> {
-        use candle_core::hip_backend::cudarc::driver::{sys, DevicePtr};
+    /// Offset of the remap values in the fill staging buffer, past the expert's blocks.
+    fn remap_values_offset(&self) -> usize {
+        let bytes: usize = self.set.stacks.iter().map(|stack| stack.expert_bytes).sum();
+        bytes.next_multiple_of(REMAP_VALUES_BYTES)
+    }
 
-        for (stack, staged) in self.set.stacks.iter().zip(staged) {
-            let stream = staged.device().as_hip_device()?.cuda_stream();
-            let (storage, layout) = staged.storage_and_layout();
-            let candle_core::Storage::Hip(src) = &*storage else {
-                candle_core::bail!("hot cache staging must live on the GPU");
-            };
-            let src = src.as_cuda_slice::<u8>()?.slice(layout.start_offset()..);
-            let (src_ptr, _src_guard) = src.device_ptr(&stream);
-            // SAFETY: the staged buffer holds one expert and lives until the copy is enqueued on
-            // the stream that frees it.
+    /// Enqueues the uploads of the staged `expert` into `slot` on the serving stream, `evicted`
+    /// unmapped before its blocks are overwritten and `expert` mapped once its blocks are in: a
+    /// graph replayed in between serves neither of them from this slot.
+    fn write(
+        &self,
+        slot: usize,
+        expert: usize,
+        evicted: Option<usize>,
+        device: &Device,
+        staging: &mut FillStaging,
+    ) -> Result<()> {
+        use candle_core::hip_backend::cudarc::driver::sys;
+
+        let stream = device.as_hip_device()?.cuda_stream();
+        let values = self.remap_values_offset();
+        // SAFETY: the staging buffer holds REMAP_VALUES_BYTES past `values`; the uploads below read
+        // them before the event recorded at the end, which the next fill waits for.
+        unsafe {
+            let tail = staging.ptr.add(values);
+            tail.cast::<f32>().write_unaligned(0.0);
+            tail.add(4).cast::<u32>().write_unaligned(slot as u32);
+            tail.add(8).cast::<f32>().write_unaligned(1.0);
+            if let Some(evicted) = evicted {
+                SlotRemap::set(&self.remap.hot, evicted, tail, &stream)?;
+            }
+        }
+        let mut offset = 0;
+        for stack in &self.set.stacks {
+            // SAFETY: the staged expert stays in the buffer until the event recorded below.
             unsafe {
                 stack.copy_in(
                     slot,
                     1,
-                    src_ptr as *const std::ffi::c_void,
-                    sys::CU_MEMCPY_DEVICE_TO_DEVICE,
+                    staging.ptr.add(offset) as *const std::ffi::c_void,
+                    sys::CU_MEMCPY_HOST_TO_DEVICE,
                     &stream,
                 )?;
             }
+            offset += stack.expert_bytes;
         }
+        // SAFETY: as above.
+        unsafe {
+            let tail = staging.ptr.add(values);
+            SlotRemap::set(&self.remap.slot, expert, tail.add(4), &stream)?;
+            SlotRemap::set(&self.remap.hot, expert, tail.add(8), &stream)?;
+        }
+        staging.uploaded = Some(
+            stream
+                .record_event(None)
+                .map_err(candle_core::Error::wrap)?,
+        );
         Ok(())
     }
 }
@@ -151,6 +282,7 @@ struct FillJob {
     shared: Arc<HotShared>,
     slot: usize,
     expert: usize,
+    evicted: Option<usize>,
 }
 
 // The cache worker owns everything that must never touch the serving
@@ -158,7 +290,10 @@ struct FillJob {
 // snapshots, and slot fills (dequant or staging + upload). Serving sends each
 // step's CPU-resident ids here; the worker reads them at its own pace.
 enum CacheMsg {
-    Route { shared: Arc<HotShared>, ids: Tensor },
+    Route {
+        shared: Arc<HotShared>,
+        ids: Vec<u32>,
+    },
     Fill(FillJob),
 }
 
@@ -169,11 +304,22 @@ fn cache_sender() -> &'static mpsc::Sender<CacheMsg> {
         std::thread::spawn(move || {
             for msg in rx {
                 match msg {
-                    CacheMsg::Route { shared, ids } => {
-                        let Ok(ids_host) = ids.to_vec1::<u32>() else {
-                            continue;
-                        };
+                    CacheMsg::Route {
+                        shared,
+                        ids: ids_host,
+                    } => {
                         let mut state = shared.state.lock().unwrap();
+                        state.tick += 1;
+                        let tick = state.tick;
+                        for &e in &ids_host {
+                            if let Some(slot) = state.slot_of_expert[e as usize] {
+                                state.last_used[slot as usize] = tick;
+                            }
+                        }
+                        state.routed_steps += 1;
+                        if state.routed_steps.is_multiple_of(HOT_COUNT_HALF_LIFE_STEPS) {
+                            state.use_count.iter_mut().for_each(|count| *count /= 2);
+                        }
                         for &e in &ids_host {
                             state.use_count[e as usize] =
                                 state.use_count[e as usize].saturating_add(1);
@@ -184,6 +330,7 @@ fn cache_sender() -> &'static mpsc::Sender<CacheMsg> {
                         cache.admit(&mut state, &ids_host);
                     }
                     CacheMsg::Fill(job) => {
+                        crate::phase_profile::count_fill();
                         if let Err(err) = run_fill(&job) {
                             tracing::error!("expert hot cache fill failed: {err}");
                             let mut state = job.shared.state.lock().unwrap();
@@ -232,12 +379,15 @@ fn run_fill(job: &FillJob) -> Result<()> {
             state.publish(slot, expert);
         }
         #[cfg(feature = "rocm")]
-        SlotStore::Quantized(quantized) => {
-            let staged = quantized.stage(expert, device)?;
+        SlotStore::Quantized(quantized) => FILL_STAGING.with(|staging| -> Result<()> {
+            let mut staging = staging.borrow_mut();
+            quantized.stage(expert, device, &mut staging)?;
             let mut state = shared.state.lock().unwrap();
-            quantized.write(slot, &staged)?;
+            let staging = staging.as_mut().expect("staged above");
+            quantized.write(slot, expert, job.evicted, device, staging)?;
             state.publish(slot, expert);
-        }
+            Ok(())
+        })?,
     }
     Ok(())
 }
@@ -246,14 +396,15 @@ pub(super) struct HotExpertCache {
     shared: Arc<HotShared>,
 }
 
-pub(super) struct HotForward<'a> {
-    pub xs: &'a Tensor,
+/// The routing of one step, read on the host, and the device hidden states the hot pairs take.
+pub(super) struct HotStep<'a> {
     pub xs_flat: &'a Tensor,
-    pub topk_weights: &'a Tensor,
-    pub topk_ids: &'a Tensor,
-    pub cold: &'a FastExpertsWeights,
-    pub config: MoEForwardConfig,
-    pub shape: MoEForwardShape,
+    pub staging: &'a crate::utils::pinned_staging::PinnedStaging,
+    pub ids: &'a [u32],
+    pub weights: &'a [f32],
+    pub topk: usize,
+    pub prefill: bool,
+    pub act: Activation,
 }
 
 /// A routed (token, expert) pair served from a slot.
@@ -330,6 +481,7 @@ impl HotExpertCache {
             Some(sources) => SlotStore::Quantized(QuantizedSlots {
                 set: SlotSet::like(&sources, slots, device)?,
                 sources,
+                remap: SlotRemap::new(num_experts, device)?,
             }),
             None => Self::bf16_store(slots, inter, hidden, device)?,
         };
@@ -351,6 +503,7 @@ impl HotExpertCache {
                 last_used: vec![0; slots],
                 use_count: vec![0; num_experts],
                 tick: 0,
+                routed_steps: 0,
             }),
             store,
             sources,
@@ -370,124 +523,84 @@ impl HotExpertCache {
         })
     }
 
-    pub(super) fn try_forward_split(&self, f: HotForward) -> Result<Option<Tensor>> {
+    /// Enqueues on the GPU the routed pairs whose expert sits in a filled slot. Returns their token
+    /// indices and weighted output rows (None when no pair is hot), and the pairs left to the CPU.
+    pub(super) fn launch_hot(&self, step: HotStep) -> Result<(Option<(Tensor, Tensor)>, Vec<u32>)> {
         let shared = &self.shared;
-        let (tokens, topk, hidden) = (f.shape.num_tokens, f.topk_ids.dims()[1], f.shape.hidden_dim);
-        let dev = f.xs.device().clone();
-        // Routing reads go through the cheap device-to-host copy path (the
-        // same mechanism the no-cache lane uses): enqueue both copies so
-        // the second overlaps the first host read. The admission policy no
-        // longer runs on the serving thread - this step's ids ship to the
-        // cache worker, which owns use counts, admission, and fills.
-        let ids_cpu = f
-            .topk_ids
-            .flatten_all()?
-            .to_dtype(DType::U32)?
-            .to_device(&Device::Cpu)?;
-        let weights_cpu = f.topk_weights.flatten_all()?.to_device(&Device::Cpu)?;
-        let topk_ids_host: Vec<u32> = ids_cpu.to_vec1()?;
-        let weights_host: Vec<f32> = weights_cpu.to_vec1()?;
-        // Shipped once this step has taken its slots: sent earlier, its own cold experts could
-        // win the admission and evict the slots it is about to read.
-        let route = CacheMsg::Route {
-            shared: shared.clone(),
-            ids: ids_cpu,
-        };
-
         // Held until the hot matmuls are enqueued: the fill worker evicts and rewrites slots in
         // place on the same device stream, under this lock. Released earlier, an eviction could
         // enqueue its write before this step's matmul, which would then read another expert's
         // weights for a pair mapped to that slot.
-        let mut state = shared.state.lock().unwrap();
-        state.tick += 1;
-        let tick = state.tick;
+        let state = shared.state.lock().unwrap();
         let mut hot = Vec::new();
-        let mut cold_pairs: Vec<u32> = Vec::new();
-        for (pair, &e) in topk_ids_host.iter().enumerate() {
+        let mut cold = Vec::new();
+        for (pair, &e) in step.ids.iter().enumerate() {
             match state.slot_of_expert[e as usize] {
-                Some(slot) => {
-                    state.last_used[slot as usize] = tick;
-                    hot.push(HotPair { pair, slot });
+                Some(slot) => hot.push(HotPair { pair, slot }),
+                None => cold.push(pair as u32),
+            }
+        }
+        crate::moe::cpu_moe::record_hot_cache_pairs(hot.len(), step.ids.len());
+        let rows = if hot.is_empty() {
+            None
+        } else {
+            Some(match &shared.store {
+                SlotStore::Bf16 { gate_up, down } => {
+                    shared.bf16_rows(gate_up, down, &step, &hot)?
                 }
-                None => cold_pairs.push(pair as u32),
-            }
-        }
-        crate::moe::cpu_moe::record_hot_cache_pairs(hot.len(), topk_ids_host.len());
-        // No filled slot means nothing to serve from VRAM this step.
-        if hot.is_empty() {
-            drop(state);
-            let _ = cache_sender().send(route);
-            return Ok(None);
-        }
-        let (idx_t, hot_rows) = match &shared.store {
-            SlotStore::Bf16 { gate_up, down } => {
-                shared.bf16_rows(gate_up, down, &f, &hot, &weights_host)?
-            }
-            #[cfg(feature = "rocm")]
-            SlotStore::Quantized(quantized) => {
-                shared.quantized_rows(quantized, &f, &hot, &weights_host)?
-            }
+                #[cfg(feature = "rocm")]
+                SlotStore::Quantized(quantized) => shared.quantized_rows(quantized, &step, &hot)?,
+            })
         };
         drop(state);
-        let _ = cache_sender().send(route);
-
-        // Cold path: CPU gather for the pairs whose experts are not cached.
-        let (all_idx, all_rows) = if cold_pairs.is_empty() {
-            (idx_t, hot_rows)
-        } else {
-            let n_cold = cold_pairs.len();
-            let cold_tokens: Vec<u32> = cold_pairs.iter().map(|&p| p / topk as u32).collect();
-            let cold_ids: Vec<u32> = cold_pairs
-                .iter()
-                .map(|&p| topk_ids_host[p as usize])
-                .collect();
-            let cold_weights: Vec<f32> = cold_pairs
-                .iter()
-                .map(|&p| weights_host[p as usize])
-                .collect();
-            let cold_ids = Tensor::from_vec(cold_ids, (n_cold, 1), &Device::Cpu)?;
-            let cold_weights = Tensor::from_vec(cold_weights, (n_cold, 1), &Device::Cpu)?;
-            let token_idx_cpu = Tensor::from_vec(cold_tokens, n_cold, &Device::Cpu)?;
-            let xs_cpu = f.xs.to_device(&Device::Cpu)?;
-            let cold_xs = xs_cpu
-                .reshape((tokens, hidden))?
-                .index_select(&token_idx_cpu, 0)?
-                .reshape((n_cold, 1, hidden))?;
-            let cold_flat = cold_xs.reshape((n_cold, hidden))?;
-            let cold_forward = MoEForward {
-                xs: &cold_xs,
-                xs_flat: &cold_flat,
-                topk_weights: &cold_weights,
-                topk_ids: &cold_ids,
-                original_dtype: f.xs.dtype(),
-                shape: MoEForwardShape::new(n_cold, 1, hidden),
-                lora: None,
-            };
-            let cold_forward_config = MoEForwardConfig {
-                num_experts: f.config.num_experts,
-                num_experts_per_tok: 1,
-                act: f.config.act,
-            };
-            let cold_out = match f.cold.forward_indexed(&cold_forward, cold_forward_config)? {
-                Some(down) => {
-                    let input_dtype = f.xs.dtype();
-                    let down = down.squeeze(1)?.to_dtype(DType::F32)?; // [n, hidden]
-                    let w = cold_weights.to_dtype(DType::F32)?; // [n, 1]
-                    down.broadcast_mul(&w)?.to_dtype(input_dtype)?
-                }
-                None => f.cold.forward_gather(&cold_forward, cold_forward_config)?,
-            };
-            let cold_idx_dev = token_idx_cpu.to_device(&dev)?;
-            let cold_rows_dev = cold_out.to_device(&dev)?;
-            let all_idx = Tensor::cat(&[&idx_t, &cold_idx_dev], 0)?;
-            let all_rows = Tensor::cat(&[&hot_rows, &cold_rows_dev], 0)?;
-            (all_idx, all_rows)
-        };
-        let ys = Tensor::zeros((tokens, hidden), f.xs.dtype(), &dev)?
-            .index_add(&all_idx, &all_rows, 0)?;
+        // Shipped once this step has taken its slots: sent earlier, its own cold experts could
+        // win the admission and evict the slots it is about to read.
+        self.route(step.ids.to_vec());
         #[cfg(test)]
-        HOT_FORWARDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(Some(ys))
+        if rows.is_some() {
+            HOT_FORWARDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok((rows, cold))
+    }
+
+    /// The weighted sum over the hot experts of every row of `xs_flat` (`[tokens, hidden]`),
+    /// computed on the device from the slots the remap table names, so a decode graph captures
+    /// it; with the `[tokens, topk]` F32 mask of the pairs it served. None for BF16 slots.
+    pub(super) fn device_hot(
+        &self,
+        xs_flat: &Tensor,
+        ids: &Tensor,
+        weights: &Tensor,
+        act: Activation,
+    ) -> Result<Option<(Tensor, Tensor)>> {
+        #[cfg(feature = "rocm")]
+        if let SlotStore::Quantized(quantized) = &self.shared.store {
+            let (tokens, topk) = ids.dims2()?;
+            let flat = ids.flatten_all()?.to_dtype(DType::U32)?;
+            let slot_ids = quantized.remap.slot.index_select(&flat, 0)?;
+            let mask = quantized.remap.hot.index_select(&flat, 0)?;
+            let weights = (weights.flatten_all()?.to_dtype(DType::F32)? * &mask)?;
+            let ys = quantized.set.routed(
+                xs_flat,
+                &slot_ids.reshape((tokens, topk))?,
+                &weights.reshape((tokens, topk))?,
+                act,
+            )?;
+            #[cfg(test)]
+            HOT_FORWARDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(Some((ys, mask.reshape((tokens, topk))?)));
+        }
+        let _ = (xs_flat, ids, weights, act);
+        Ok(None)
+    }
+
+    /// Hands a step's routing to the cache worker, which counts the uses, refreshes the recency
+    /// of the slots and admits experts.
+    pub(super) fn route(&self, ids: Vec<u32>) {
+        let _ = cache_sender().send(CacheMsg::Route {
+            shared: self.shared.clone(),
+            ids,
+        });
     }
 
     fn admit(&self, state: &mut HotState, ids: &[u32]) {
@@ -498,7 +611,11 @@ impl HotExpertCache {
         let mut unique = ids.to_vec();
         unique.sort_unstable();
         unique.dedup();
+        let mut fills = 0;
         for &e in &unique {
+            if fills == HOT_FILLS_PER_STEP {
+                break;
+            }
             let e = e as usize;
             if state.slot_of_expert[e].is_some() {
                 continue;
@@ -516,22 +633,25 @@ impl HotExpertCache {
                     shared: self.shared.clone(),
                     slot,
                     expert: e,
+                    evicted: None,
                 }));
+                fills += 1;
                 continue;
             }
             if state.use_count[e] < HOT_ADMISSION_USES {
                 continue;
             }
-            // All slots busy: evict the LRU filled slot.
-            if let Some(slot) = (0..self.shared.slots)
-                .min_by_key(|&s| {
-                    if matches!(state.slot_kind[s], HotSlot::Filled) {
-                        state.last_used[s]
-                    } else {
-                        u64::MAX
-                    }
-                })
+            // All slots busy: evict the filled slot routed least lately (the LRU one among
+            // ties), and only for an expert routed more. An LRU swap on every miss uploaded
+            // most of the misses of each step and kept the stream busy with the copies.
+            let victim = (0..self.shared.slots)
                 .filter(|&s| matches!(state.slot_kind[s], HotSlot::Filled))
+                .min_by_key(|&s| {
+                    let count = state.use_count[state.slot_expert[s] as usize];
+                    (count, state.last_used[s])
+                });
+            if let Some(slot) = victim
+                .filter(|&s| state.use_count[e] > state.use_count[state.slot_expert[s] as usize])
             {
                 let old_expert = state.slot_expert[slot];
                 if old_expert != u32::MAX {
@@ -543,7 +663,9 @@ impl HotExpertCache {
                     shared: self.shared.clone(),
                     slot,
                     expert: e,
+                    evicted: (old_expert != u32::MAX).then_some(old_expert as usize),
                 }));
+                fills += 1;
             }
         }
     }
@@ -557,12 +679,12 @@ impl HotShared {
         &self,
         gate_up: &Tensor,
         down: &Tensor,
-        f: &HotForward,
+        step: &HotStep,
         hot: &[HotPair],
-        weights_host: &[f32],
     ) -> Result<(Tensor, Tensor)> {
-        let (topk, hidden, inter) = (f.topk_ids.dims()[1], f.shape.hidden_dim, self.inter);
-        let dev = f.xs.device();
+        let (topk, hidden, inter) = (step.topk, step.xs_flat.dim(1)?, self.inter);
+        let (dev, dtype, weights_host) =
+            (step.xs_flat.device(), step.xs_flat.dtype(), step.weights);
         let mut slot_pairs: Vec<Vec<usize>> = vec![Vec::new(); self.slots];
         for h in hot {
             slot_pairs[h.slot as usize].push(h.pair);
@@ -582,7 +704,7 @@ impl HotShared {
             }
         }
         let idx_t = Tensor::from_vec(batch_idx, rows, dev)?;
-        let xs_rows = f
+        let xs_rows = step
             .xs_flat
             .to_dtype(DType::BF16)?
             .index_select(&idx_t, 0)?
@@ -590,13 +712,13 @@ impl HotShared {
         let gu_out = xs_rows.matmul(&gate_up.transpose(1, 2)?)?; // [slots, max_m, 2i]
         let gate = gu_out.narrow(2, 0, inter)?;
         let up = gu_out.narrow(2, inter, inter)?;
-        let down_in = (up * gate.apply(&f.config.act)?)?; // [slots, max_m, inter]
+        let down_in = (up * gate.apply(&step.act)?)?; // [slots, max_m, inter]
         let hot_out = down_in.matmul(&down.transpose(1, 2)?)?; // [slots, max_m, hidden]
-        let w_t = Tensor::from_vec(pair_w, (rows, 1), dev)?.to_dtype(f.xs.dtype())?;
+        let w_t = Tensor::from_vec(pair_w, (rows, 1), dev)?.to_dtype(dtype)?;
         // The slots are BF16 whatever the model dtype.
         let hot_rows = hot_out
             .reshape((rows, hidden))?
-            .to_dtype(f.xs.dtype())?
+            .to_dtype(dtype)?
             .broadcast_mul(&w_t)?;
         Ok((idx_t, hot_rows))
     }
@@ -608,23 +730,22 @@ impl HotShared {
     fn quantized_rows(
         &self,
         quantized: &QuantizedSlots,
-        f: &HotForward,
+        step: &HotStep,
         hot: &[HotPair],
-        weights_host: &[f32],
     ) -> Result<(Tensor, Tensor)> {
-        let topk = f.topk_ids.dims()[1];
         let mut pairs = SlotPairs::default();
         for h in hot {
-            pairs.push((h.pair / topk) as u32, h.slot, weights_host[h.pair]);
+            pairs.push((h.pair / step.topk) as u32, h.slot, step.weights[h.pair]);
         }
         quantized
             .set
-            .rows(f.xs_flat, f.shape.phase.is_prefill(), f.config.act, pairs)
+            .rows(step.xs_flat, step.prefill, step.act, pairs, step.staging)
     }
 }
 
 #[cfg(all(test, feature = "rocm"))]
 mod tests {
+    use super::super::backends::FastExpertsWeights;
     use super::super::test_support::{
         cold, on_cpu, on_gpu, relative, routed, sources, Dims, Routed, QWEN3_30B_A3B, SMALL,
     };
@@ -645,7 +766,7 @@ mod tests {
         slots: usize,
         quantized: bool,
         hip: &Device,
-    ) -> Result<HotExpertCache> {
+    ) -> Result<Arc<HotExpertCache>> {
         let stacks = quantized.then(|| quantized_sources(hip, sources)).flatten();
         assert_eq!(
             stacks.is_some(),
@@ -668,33 +789,59 @@ mod tests {
                 shared: cache.shared.clone(),
                 slot: expert,
                 expert,
+                evicted: None,
             })?;
         }
         hip.synchronize()?;
-        Ok(cache)
+        Ok(Arc::new(cache))
     }
 
-    fn served(
+    /// The block as a decode graph runs it: the hot experts on the device from the remap table,
+    /// the hop for the pairs their mask leaves to the CPU.
+    fn served_on_device(
         d: Dims,
-        cache: &HotExpertCache,
+        cache: &Arc<HotExpertCache>,
         cold: &FastExpertsWeights,
         r: &Routed,
     ) -> Result<Tensor> {
-        let (b, s, h) = r.xs.dims3()?;
-        let shape = MoEForwardShape::new(b, s, h);
-        let xs_flat = r.xs.reshape(shape.flat())?;
-        let ys = cache
-            .try_forward_split(HotForward {
-                xs: &r.xs,
-                xs_flat: &xs_flat,
-                topk_weights: &r.weights,
-                topk_ids: &r.ids,
-                cold,
-                config: d.config(),
-                shape,
-            })?
-            .expect("filled slots serve the step");
-        ys.to_dtype(DType::F32)?.to_device(&Device::Cpu)
+        let lane = super::super::SplitLane {
+            cold: cold.clone(),
+            hot: Some(cache.clone()),
+            staging: Arc::default(),
+            config: d.config(),
+        };
+        let (hot, served) = lane
+            .device_hot(&r.xs, &r.weights, &r.ids)?
+            .expect("quantized slots run on the device");
+        let rest = lane.forward(&r.xs, &r.weights, &r.ids, Some(&served))?;
+        (hot.reshape(r.xs.shape())? + rest)?
+            .flatten_to(1)?
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)
+    }
+
+    /// The hop of a split lane whose hot slots are `cache`.
+    fn served(
+        d: Dims,
+        cache: &Arc<HotExpertCache>,
+        cold: &FastExpertsWeights,
+        r: &Routed,
+    ) -> Result<Tensor> {
+        let lane = super::super::SplitLane {
+            cold: cold.clone(),
+            hot: Some(cache.clone()),
+            staging: Arc::default(),
+            config: d.config(),
+        };
+        let before = HOT_FORWARDS.load(std::sync::atomic::Ordering::Relaxed);
+        let ys = lane.forward(&r.xs, &r.weights, &r.ids, None)?;
+        assert!(
+            HOT_FORWARDS.load(std::sync::atomic::Ordering::Relaxed) > before,
+            "filled slots serve the step"
+        );
+        ys.flatten_to(1)?
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)
     }
 
     #[test]
@@ -726,7 +873,14 @@ mod tests {
             let r = routed(d, tokens, &hip)?;
             let cpu = on_cpu(d, &cold, &r)?;
             let gpu = on_gpu(d, &sources, &r)?;
-            let q4k = served(d, &filled(d, &sources, slots, true, &hip)?, &cold, &r)?;
+            let q4k_slots = filled(d, &sources, slots, true, &hip)?;
+            let q4k = served(d, &q4k_slots, &cold, &r)?;
+            // Decode steps only: prefills keep the host path.
+            let on_device = if tokens == 1 {
+                served_on_device(d, &q4k_slots, &cold, &r)?
+            } else {
+                q4k.clone()
+            };
             let bf16 = served(d, &filled(d, &sources, slots, false, &hip)?, &cold, &r)?;
             let (q_gpu, q_cpu, b_cpu, q_b, gpu_cpu) = (
                 relative(&q4k, &gpu)?,
@@ -744,8 +898,18 @@ mod tests {
             // paths quantize differently.
             if slots == d.experts {
                 assert!(q_gpu < 1e-4, "Q4_K slots vs GPU experts: {q_gpu}");
+                let dev_gpu = relative(&on_device, &gpu)?;
+                assert!(
+                    dev_gpu < 1e-4,
+                    "device-side slots vs GPU experts: {dev_gpu}"
+                );
             }
             let bound = 0.05;
+            let dev_cpu = relative(&on_device, &cpu)?;
+            assert!(
+                dev_cpu < bound,
+                "device-side slots vs CPU experts: {dev_cpu}"
+            );
             assert!(q_cpu < bound, "Q4_K slots vs CPU experts: {q_cpu}");
             assert!(b_cpu < bound, "BF16 slots vs CPU experts: {b_cpu}");
             assert!(q_b < bound, "Q4_K vs BF16 slots: {q_b}");

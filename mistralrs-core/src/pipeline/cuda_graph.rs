@@ -2597,10 +2597,18 @@ pub(crate) enum CudaDecodeGraphReplayInput<'a> {
 impl CudaDecodeGraphEntry {
     /// One decode step: every segment with its host boundary, then the last graph.
     fn launch_graphs(&self) -> candle_core::Result<()> {
+        use crate::phase_profile::{Phase, Timer};
+
         for segment in &self.segments {
             segment.launch()?;
         }
-        self.graph.launch()
+        let launch = Timer::host(Phase::GraphLaunch);
+        self.graph.launch()?;
+        launch.stop()?;
+        crate::phase_profile::drain(
+            Phase::SegmentDrain,
+            self.input_ids.as_detached_tensor().device(),
+        )
     }
 
     pub(crate) fn with_spec_state(
@@ -6234,6 +6242,10 @@ mod tests {
         fn run(&self, inputs: &[Tensor]) -> candle_core::Result<Tensor> {
             let x = inputs[0].to_device(&Device::Cpu)?;
             (x.sqr()? + 10.0)?.to_device(inputs[0].device())
+        }
+
+        fn phase(&self) -> crate::phase_profile::Phase {
+            crate::phase_profile::Phase::Hop
         }
     }
 

@@ -12,6 +12,7 @@ use mistralrs_quant::QuantMethod;
 use super::backends::FastExpertsWeights;
 use super::forward::{MoEForward, MoEForwardConfig, MoEForwardShape};
 use crate::layers::Activation;
+use crate::utils::pinned_staging::PinnedStaging;
 
 /// Bytes of one expert of a `[experts, n, k]` GGUF stack.
 pub(super) fn expert_bytes(stack: &QTensor) -> Result<usize> {
@@ -176,12 +177,13 @@ impl SlotSet {
         prefill: bool,
         act: Activation,
         pairs: SlotPairs,
+        staging: &PinnedStaging,
     ) -> Result<(Tensor, Tensor)> {
         let (n, hidden) = (pairs.tokens.len(), xs_flat.dim(1)?);
-        let dev = xs_flat.device();
-        let idx = Tensor::from_vec(pairs.tokens, n, dev)?;
-        let slot_ids = Tensor::from_vec(pairs.slots, (n, 1), dev)?;
-        let weights = Tensor::from_vec(pairs.weights, (n, 1), dev)?;
+        let (dev, cpu) = (xs_flat.device(), &candle_core::Device::Cpu);
+        let idx = staging.upload(&Tensor::from_vec(pairs.tokens, n, cpu)?, dev)?;
+        let slot_ids = staging.upload(&Tensor::from_vec(pairs.slots, (n, 1), cpu)?, dev)?;
+        let weights = staging.upload(&Tensor::from_vec(pairs.weights, (n, 1), cpu)?, dev)?;
         let pair_xs = xs_flat.index_select(&idx, 0)?;
         let shape = if prefill {
             MoEForwardShape::new(1, n, hidden)

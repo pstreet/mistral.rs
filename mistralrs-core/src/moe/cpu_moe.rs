@@ -14,6 +14,8 @@ pub const ALL_LAYERS: usize = usize::MAX;
 static LAYERS: AtomicUsize = AtomicUsize::new(0);
 // Stores bytes + 1, as LAYERS.
 static HOT_CACHE_BYTES: AtomicUsize = AtomicUsize::new(0);
+// Layers that share the hot-cache budget, set with their share.
+static HOT_CACHE_LAYERS: AtomicUsize = AtomicUsize::new(1);
 static PLACED: AtomicBool = AtomicBool::new(false);
 // Routed pairs of the hot-cached layers in the low 32 bits, those served from slots in the high 32 bits.
 static HOT_CACHE_PAIRS: AtomicU64 = AtomicU64::new(0);
@@ -143,8 +145,20 @@ fn hot_cache_bytes() -> usize {
 pub(crate) fn expert_hot_bytes(expert_device: Option<&Device>, num_layers: usize) -> Option<usize> {
     expert_device.filter(|d| d.is_cpu())?;
     let layers = cpu_moe_layers().min(num_layers).max(1);
+    HOT_CACHE_LAYERS.store(layers, Ordering::Relaxed);
     let bytes = hot_cache_bytes() / layers;
     (bytes > 0).then_some(bytes)
+}
+
+/// Hot-cache VRAM of each layer sharing the budget: its configured share, cut so that every one
+/// of them fits in `free` bytes minus `reserve`.
+pub(crate) fn fair_hot_layer_bytes(layer_bytes: usize, free: usize, reserve: usize) -> usize {
+    let layers = HOT_CACHE_LAYERS.load(Ordering::Relaxed).max(1);
+    fair_share(layer_bytes, layers, free, reserve)
+}
+
+fn fair_share(layer_bytes: usize, layers: usize, free: usize, reserve: usize) -> usize {
+    layer_bytes.min(free.saturating_sub(reserve) / layers)
 }
 
 /// Slots that `layer_bytes` of VRAM hold when one expert's gate, up and down take `slot_bytes`.
@@ -198,6 +212,18 @@ mod tests {
         assert_eq!(hot_slots(4 * bf16, bf16, 128), Some(4));
         assert_eq!(hot_slots(4 * bf16, q4k, 128), Some(14));
         assert_eq!(hot_slots(usize::MAX / 2, q4k, 128), Some(128));
+    }
+
+    #[test]
+    fn the_free_vram_is_split_evenly_over_the_cached_layers() {
+        let mib = 1 << 20;
+        // 26 layers asking 116 MiB each with 2 GiB free past the reserve get 78 MiB each.
+        assert_eq!(
+            fair_share(116 * mib, 26, 4608 * mib, 2560 * mib),
+            2048 * mib / 26
+        );
+        assert_eq!(fair_share(116 * mib, 26, 8 << 30, 2560 * mib), 116 * mib);
+        assert_eq!(fair_share(116 * mib, 26, 2048 * mib, 2560 * mib), 0);
     }
 
     #[test]

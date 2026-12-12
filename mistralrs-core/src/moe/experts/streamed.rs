@@ -17,6 +17,7 @@ use super::backends::FastExpertsWeights;
 use super::forward::MoEForwardConfig;
 use super::slots::{expert_bytes, served_sources, SlotPairs, SlotSet};
 use crate::layers::Activation;
+use crate::utils::pinned_staging::PinnedStaging;
 
 /// Most VRAM the buffers of one expert shape take (a Qwen3-30B-A3B layer is 340 MB).
 const STAGING_BYTES: usize = 768 << 20;
@@ -46,6 +47,8 @@ pub(super) struct ExpertStreamer {
     // One buffer holding every expert of the layer, or two that alternate chunks.
     buffers: Vec<ChunkBuffer>,
     copy_stream: Arc<CudaStream>,
+    // The chunks' routed pairs go up through it.
+    pairs_staging: PinnedStaging,
 }
 
 impl ExpertStreamer {
@@ -97,6 +100,7 @@ impl ExpertStreamer {
         Ok(Some(Self {
             buffers,
             copy_stream: compute.fork().map_err(candle_core::Error::wrap)?,
+            pairs_staging: PinnedStaging::default(),
         }))
     }
 
@@ -175,7 +179,10 @@ impl ExpertStreamer {
             compute
                 .wait(&buffer.copied)
                 .map_err(candle_core::Error::wrap)?;
-            let (chunk_idx, chunk_rows) = buffer.set.rows(xs_flat, true, act, pairs)?;
+            let (chunk_idx, chunk_rows) =
+                buffer
+                    .set
+                    .rows(xs_flat, true, act, pairs, &self.pairs_staging)?;
             buffer
                 .computed
                 .record(&compute)
@@ -196,6 +203,7 @@ impl ExpertStreamer {
         let Self {
             buffers,
             copy_stream,
+            ..
         } = self;
         let buffer_count = buffers.len();
         let buffer = &mut buffers[chunk % buffer_count];
