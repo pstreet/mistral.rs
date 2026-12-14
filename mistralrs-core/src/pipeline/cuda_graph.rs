@@ -186,6 +186,17 @@ impl Drop for CudaGraphCaptureWindow {
     }
 }
 
+/// The write side of the capture window for a thread outside every step: while held, no capture
+/// and no engine device-work segment is in flight, so the device can be synchronized and memory
+/// that captured graphs read can be remapped.
+pub(crate) fn enter_exclusive_device_window() -> parking_lot::RwLockWriteGuard<'static, ()> {
+    debug_assert!(
+        CUDA_GRAPH_STEP_GUARDS.with(|guards| guards.borrow().is_empty()),
+        "an engine step cannot take the exclusive device window"
+    );
+    CUDA_GRAPH_CAPTURE_WINDOW.write()
+}
+
 fn dbg_nanos() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

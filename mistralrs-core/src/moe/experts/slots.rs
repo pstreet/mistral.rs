@@ -2,10 +2,11 @@
 //! in place of expert ids. The hot-expert cache and the streamed prefill both hold experts so.
 
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use candle_core::hip_backend::cudarc::driver::{sys, CudaStream};
-use candle_core::quantized::QTensor;
+use candle_core::hip_backend::cudarc::driver::{sys, CudaStream, VirtualMemory};
+use candle_core::quantized::hip::{QCudaStorage, MATRIX_ROW_PADDING};
+use candle_core::quantized::{QStorage, QTensor};
 use candle_core::{Device, Result, Tensor};
 use mistralrs_quant::QuantMethod;
 
@@ -35,10 +36,16 @@ pub(super) fn served_sources(
     (served && stacks[0].dtype() == stacks[1].dtype()).then_some(stacks)
 }
 
+// VRAM granule of elastic slots: at most this much past the last mapped slot of a stack is wasted.
+const ELASTIC_CHUNK_BYTES: usize = 1 << 20;
+
 /// One projection of the slots: the blocks of `slots` experts in VRAM.
 pub(super) struct SlotStack {
     blocks: Arc<QTensor>,
     pub(super) expert_bytes: usize,
+    // Elastic stacks: the address space of every slot, with VRAM behind the leading ones only.
+    vram: Option<Mutex<VirtualMemory>>,
+    pad_bytes: usize,
 }
 
 impl SlotStack {
@@ -54,7 +61,64 @@ impl SlotStack {
         Ok(Self {
             blocks: Arc::new(QTensor::new(storage, (slots, n, k))?),
             expert_bytes,
+            vram: None,
+            pad_bytes: 0,
         })
+    }
+
+    /// Slots shaped like the experts of `source` at a fixed address, with zeroed VRAM behind the
+    /// first `mapped` of them only: kernels and captured graphs keep the address while
+    /// [`SlotStack::map_slots`] moves the end of the VRAM.
+    fn elastic(source: &QTensor, slots: usize, mapped: usize, device: &Device) -> Result<Self> {
+        let (_, n, k) = source.shape().dims3()?;
+        let dtype = source.dtype();
+        let expert_bytes = expert_bytes(source)?;
+        let pad_bytes = MATRIX_ROW_PADDING * dtype.type_size() / dtype.block_size();
+        let hip = device.as_hip_device()?;
+        let stream = hip.cuda_stream();
+        let vram = VirtualMemory::reserve(
+            stream.context().cu_device(),
+            slots * expert_bytes + pad_bytes,
+            ELASTIC_CHUNK_BYTES,
+        )
+        .map_err(candle_core::Error::wrap)?;
+        let (base, reserved) = (vram.device_ptr(), vram.reserved_bytes());
+        // SAFETY: the view never frees; `vram` keeps the range reserved as long as the stack.
+        let view = unsafe { stream.upgrade_device_ptr::<u8>(base, reserved) };
+        let storage = QStorage::Hip(QCudaStorage::from_slice(
+            hip,
+            view,
+            slots * expert_bytes,
+            dtype,
+        )?);
+        let stack = Self {
+            blocks: Arc::new(QTensor::new(storage, (slots, n, k))?),
+            expert_bytes,
+            vram: Some(Mutex::new(vram)),
+            pad_bytes,
+        };
+        let bytes = stack.map_slots(mapped.max(1))?;
+        // Masked pairs of a decode graph read slot 0 with weight 0: it must never hold NaNs.
+        let code =
+            unsafe { sys::hipMemsetAsync(base as *mut c_void, 0, bytes, stream.cu_stream()) };
+        if code != 0 {
+            candle_core::bail!("elastic slot zeroing failed with HIP code {code}");
+        }
+        stream.synchronize().map_err(candle_core::Error::wrap)?;
+        Ok(stack)
+    }
+
+    /// Puts VRAM behind the first `slots` slots (and their row padding) of an elastic stack and
+    /// releases the rest; returns the bytes now mapped. Nothing queued or running may read a slot
+    /// it releases.
+    fn map_slots(&self, slots: usize) -> Result<usize> {
+        let Some(vram) = &self.vram else {
+            return Ok(self.blocks.storage_size_in_bytes());
+        };
+        let mut vram = vram.lock().unwrap();
+        vram.map_to(slots * self.expert_bytes + self.pad_bytes)
+            .map_err(candle_core::Error::wrap)?;
+        Ok(vram.mapped_bytes())
     }
 
     fn method(&self) -> Result<Arc<dyn QuantMethod>> {
@@ -123,6 +187,36 @@ impl SlotSet {
             SlotStack::like(&sources[1], slots, device)?,
             SlotStack::like(&sources[2], slots, device)?,
         ];
+        Self::over(stacks, slots)
+    }
+
+    /// Elastic slots: address space for `slots`, VRAM for the first `mapped` (see
+    /// [`SlotSet::map_slots`]).
+    pub(super) fn elastic(
+        sources: &[Arc<QTensor>; 3],
+        slots: usize,
+        mapped: usize,
+        device: &Device,
+    ) -> Result<Self> {
+        let stacks = [
+            SlotStack::elastic(&sources[0], slots, mapped, device)?,
+            SlotStack::elastic(&sources[1], slots, mapped, device)?,
+            SlotStack::elastic(&sources[2], slots, mapped, device)?,
+        ];
+        Self::over(stacks, slots)
+    }
+
+    /// Moves the end of the VRAM of elastic slots to `slots` (at least one: masked pairs read slot
+    /// 0); returns the bytes now mapped. Nothing queued or running may read a slot it releases.
+    pub(super) fn map_slots(&self, slots: usize) -> Result<usize> {
+        let mut bytes = 0;
+        for stack in &self.stacks {
+            bytes += stack.map_slots(slots.max(1))?;
+        }
+        Ok(bytes)
+    }
+
+    fn over(stacks: [SlotStack; 3], slots: usize) -> Result<Self> {
         let weights = FastExpertsWeights {
             fused_gate_proj: stacks[0].method()?,
             fused_up_proj: stacks[1].method()?,

@@ -1,4 +1,5 @@
 mod cpu_moe;
+pub(crate) mod elastic;
 mod experts;
 
 use mistralrs_quant::Shard;
@@ -14,6 +15,7 @@ pub use cpu_moe::{
     cpu_moe_layers, set_cpu_moe_layers, set_expert_hot_cache_bytes,
     ALL_LAYERS as CPU_MOE_ALL_LAYERS,
 };
+pub use elastic::set_elastic_hot_cache;
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) use experts::GROUPED_PREFILL_MIN_TOKENS;

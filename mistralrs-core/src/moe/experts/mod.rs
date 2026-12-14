@@ -40,6 +40,8 @@ const HOT_CACHE_FREE_RESERVE_BYTES: usize = 5 << 29;
 pub use config::{prelog_moe_backend, ExpertProj, ExpertProjNames, MoEExpertsConfig};
 #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 pub(crate) use hot_cache::HOT_FORWARDS;
+#[cfg(feature = "rocm")]
+pub(crate) use hot_cache::{elastic_layers, ElasticLayer};
 
 #[cfg(feature = "cutile")]
 use backends::CutileExpertsWeights;
@@ -531,6 +533,7 @@ impl MoEExperts {
         match hot_cache::HotExpertCache::new(
             hot_cache::HotCacheShape {
                 layer_bytes,
+                max_layer_bytes: budget,
                 num_experts: self.num_experts,
                 inter: self.expert_inter,
                 hidden: self.expert_hidden,

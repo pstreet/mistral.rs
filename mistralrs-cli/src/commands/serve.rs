@@ -31,6 +31,8 @@ use crate::args::{
 use crate::ui::build_ui_router;
 
 const MEBIBYTE_BYTES: usize = 1024 * 1024;
+// About 14.7 GiB: under the dedicated VRAM of a 16 GB card, so WDDM never spills to shared memory.
+const DEFAULT_VRAM_CEILING_MB: usize = 15050;
 
 /// Run the HTTP server with the specified model
 #[allow(clippy::too_many_arguments)]
@@ -1089,6 +1091,10 @@ pub(crate) async fn apply_quant_resolution(
     }
     if let Some(mb) = device.moe_hot_cache_mb {
         mistralrs_core::set_expert_hot_cache_bytes(mb << 20);
+    }
+    if device.elastic_hot_cache {
+        let ceiling_mb = device.vram_ceiling_mb.unwrap_or(DEFAULT_VRAM_CEILING_MB);
+        mistralrs_core::set_elastic_hot_cache(ceiling_mb << 20);
     }
     if device.no_kv_offload {
         mistralrs_core::set_no_kv_offload(true);

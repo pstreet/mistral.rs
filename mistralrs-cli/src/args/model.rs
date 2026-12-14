@@ -737,6 +737,20 @@ pub struct DeviceOptions {
     #[serde(default)]
     pub moe_hot_cache_mb: Option<usize>,
 
+    /// Resize the expert hot cache at runtime with the VRAM in use on the whole machine, Windows
+    /// applications included under WSL2 (read from the Windows GPU counters, else hipMemGetInfo):
+    /// it shrinks, down to empty, when usage nears --vram-ceiling-mb and grows back, up to
+    /// --moe-hot-cache-mb, once usage has stayed well below it. Decode graphs keep running. ROCm.
+    #[arg(long)]
+    #[serde(default)]
+    pub elastic_hot_cache: bool,
+
+    /// VRAM ceiling in MB for --elastic-hot-cache [default: 15050]: the cache shrinks above it
+    /// minus 200 and grows below it minus 1700.
+    #[arg(long, value_name = "MB")]
+    #[serde(default)]
+    pub vram_ceiling_mb: Option<usize>,
+
     /// Keep the KV cache in RAM and run attention on the CPU next to it, so every weight can stay
     /// on the GPU (llama.cpp -nkvo). Only the query and the attention output cross the bus each
     /// layer; PagedAttention and decode graphs are off with it.

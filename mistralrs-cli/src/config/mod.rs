@@ -281,6 +281,10 @@ pub struct DeviceOptionsToml {
     #[serde(default)]
     pub moe_hot_cache_mb: Option<usize>,
     #[serde(default)]
+    pub elastic_hot_cache: Option<bool>,
+    #[serde(default)]
+    pub vram_ceiling_mb: Option<usize>,
+    #[serde(default)]
     pub no_kv_offload: Option<bool>,
     #[serde(default)]
     pub cpu_ple: Option<bool>,
@@ -404,6 +408,8 @@ impl DeviceOptionsToml {
             cpu_moe: self.cpu_moe.unwrap_or(false),
             n_cpu_moe: self.n_cpu_moe,
             moe_hot_cache_mb: self.moe_hot_cache_mb,
+            elastic_hot_cache: self.elastic_hot_cache.unwrap_or(false),
+            vram_ceiling_mb: self.vram_ceiling_mb,
             no_kv_offload: self.no_kv_offload.unwrap_or(false),
             cpu_ple: self.cpu_ple.unwrap_or(false),
             topology: self.topology.clone(),

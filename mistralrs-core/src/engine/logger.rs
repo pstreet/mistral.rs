@@ -167,10 +167,10 @@ impl IntervalLogger {
                         } else {
                             String::new()
                         };
-                    let moe_cache_info = crate::moe::take_hot_cache_hitrate()
-                        .map_or(String::new(), |rate| {
+                    let moe_cache_info =
+                        crate::moe::take_hot_cache_hitrate().map_or(String::new(), |rate| {
                             format!(", MoE cache hitrate {:.1}%", 100. * rate)
-                        });
+                        }) + &crate::moe::elastic::log_summary().unwrap_or_default();
                     let spec_info = if spec_draft_tokens > 0 {
                         // vLLM-style rates: accept rate over proposed draft tokens,
                         // mean acceptance length includes the bonus token.

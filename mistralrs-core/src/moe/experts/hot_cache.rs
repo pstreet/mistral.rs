@@ -45,6 +45,8 @@ struct HotState {
     use_count: Vec<u32>,
     tick: u64,
     routed_steps: u64,
+    // Slots 0..cap take experts; an elastic cache moves it, the others keep every slot.
+    cap: usize,
 }
 
 impl HotState {
@@ -52,6 +54,31 @@ impl HotState {
         self.slot_kind[slot] = HotSlot::Filled;
         self.slot_expert[slot] = expert as u32;
         self.slot_of_expert[expert] = Some(slot as u32);
+    }
+
+    /// Whether a fill of `expert` into `slot` still has its slot: a resize may have emptied it,
+    /// or emptied it and handed it to another expert, since the fill was queued.
+    fn awaits(&self, slot: usize, expert: usize) -> bool {
+        slot < self.cap
+            && matches!(self.slot_kind[slot], HotSlot::Filling)
+            && self.slot_expert[slot] as usize == expert
+    }
+
+    /// Empties the slots from `cap` on and stops admitting into them.
+    #[cfg(feature = "rocm")]
+    fn shrink_to(&mut self, cap: usize) {
+        for slot in cap..self.cap {
+            let expert = self.slot_expert[slot];
+            if expert != u32::MAX
+                && self.slot_of_expert[expert as usize].map(|s| s as usize) == Some(slot)
+            {
+                self.slot_of_expert[expert as usize] = None;
+            }
+            self.slot_kind[slot] = HotSlot::Empty;
+            self.slot_expert[slot] = u32::MAX;
+            self.last_used[slot] = 0;
+        }
+        self.cap = cap;
     }
 }
 
@@ -91,14 +118,16 @@ impl SlotRemap {
         })
     }
 
-    /// Enqueues on `stream` the copy of the 4 bytes at `src` into entry `index` of `table`.
+    /// Enqueues on `stream` the copy of the `count` 4-byte entries at `src` into `table` from entry
+    /// `index` on.
     ///
     /// # Safety
-    /// `src` must stay valid until the copy completes.
+    /// `src` must hold `count` entries and stay valid until the copy completes.
     unsafe fn set(
         table: &Tensor,
         index: usize,
         src: *const u8,
+        count: usize,
         stream: &candle_core::hip_backend::cudarc::driver::CudaStream,
     ) -> Result<()> {
         use candle_core::hip_backend::cudarc::driver::{sys, DevicePtr};
@@ -115,7 +144,7 @@ impl SlotRemap {
         let code = sys::hipMemcpyAsync(
             (base + ((layout.start_offset() + index) * 4) as u64) as *mut std::ffi::c_void,
             src.cast(),
-            4,
+            4 * count,
             sys::CU_MEMCPY_HOST_TO_DEVICE,
             stream.cu_stream(),
         );
@@ -123,6 +152,35 @@ impl SlotRemap {
             candle_core::bail!("slot remap update failed with HIP code {code}");
         }
         Ok(())
+    }
+
+    /// Rewrites both tables from `state` and waits for the whole device: unmapped experts get slot
+    /// 0 (always backed) with a 0.0 mask, so no graph replayed after this reads another slot of
+    /// them, and none replayed before still runs.
+    fn upload(
+        &self,
+        state: &HotState,
+        stream: &candle_core::hip_backend::cudarc::driver::CudaStream,
+    ) -> Result<()> {
+        let slot = state
+            .slot_of_expert
+            .iter()
+            .map(|slot| slot.unwrap_or(0))
+            .collect::<Vec<u32>>();
+        let hot = state
+            .slot_of_expert
+            .iter()
+            .map(|slot| if slot.is_some() { 1f32 } else { 0f32 })
+            .collect::<Vec<f32>>();
+        // SAFETY: both sources outlive the stream synchronization below.
+        unsafe {
+            Self::set(&self.slot, 0, slot.as_ptr().cast(), slot.len(), stream)?;
+            Self::set(&self.hot, 0, hot.as_ptr().cast(), hot.len(), stream)?;
+        }
+        stream
+            .context()
+            .synchronize()
+            .map_err(candle_core::Error::wrap)
     }
 }
 
@@ -213,7 +271,7 @@ impl QuantizedSlots {
             tail.add(4).cast::<u32>().write_unaligned(slot as u32);
             tail.add(8).cast::<f32>().write_unaligned(1.0);
             if let Some(evicted) = evicted {
-                SlotRemap::set(&self.remap.hot, evicted, tail, &stream)?;
+                SlotRemap::set(&self.remap.hot, evicted, tail, 1, &stream)?;
             }
         }
         let mut offset = 0;
@@ -233,8 +291,8 @@ impl QuantizedSlots {
         // SAFETY: as above.
         unsafe {
             let tail = staging.ptr.add(values);
-            SlotRemap::set(&self.remap.slot, expert, tail.add(4), &stream)?;
-            SlotRemap::set(&self.remap.hot, expert, tail.add(8), &stream)?;
+            SlotRemap::set(&self.remap.slot, expert, tail.add(4), 1, &stream)?;
+            SlotRemap::set(&self.remap.hot, expert, tail.add(8), 1, &stream)?;
         }
         staging.uploaded = Some(
             stream
@@ -275,6 +333,8 @@ struct HotShared {
     inter: usize,
     hidden: usize,
     slots: usize,
+    #[cfg(feature = "rocm")]
+    slot_bytes: usize,
     num_experts: usize,
 }
 
@@ -335,12 +395,11 @@ fn cache_sender() -> &'static mpsc::Sender<CacheMsg> {
                             tracing::error!("expert hot cache fill failed: {err}");
                             let mut state = job.shared.state.lock().unwrap();
                             let slot = job.slot;
-                            let expert = state.slot_expert[slot];
-                            if expert != u32::MAX {
-                                state.slot_of_expert[expert as usize] = None;
+                            if state.awaits(slot, job.expert) {
+                                state.slot_of_expert[job.expert] = None;
+                                state.slot_kind[slot] = HotSlot::Empty;
+                                state.slot_expert[slot] = u32::MAX;
                             }
-                            state.slot_kind[slot] = HotSlot::Empty;
-                            state.slot_expert[slot] = u32::MAX;
                         }
                     }
                 }
@@ -353,6 +412,8 @@ fn cache_sender() -> &'static mpsc::Sender<CacheMsg> {
 // Every write lands on the device stream under the state lock, so a concurrent step either sees
 // the previous slot contents (the slot is Filling: no pair maps to it) or the new ones.
 fn run_fill(job: &FillJob) -> Result<()> {
+    // Work queued on a capturing stream from this thread would land in the graph: wait out captures.
+    let _device_work = crate::pipeline::cuda_graph::enter_cuda_graph_step_window();
     let shared = &job.shared;
     let (device, inter, hidden) = (&shared.device, shared.inter, shared.hidden);
     let (slot, expert) = (job.slot, job.expert);
@@ -374,6 +435,9 @@ fn run_fill(job: &FillJob) -> Result<()> {
             let expert_gate_up = Tensor::cat(&[gate, up], 0)?.unsqueeze(0)?.contiguous()?;
             let expert_down = down_rows.unsqueeze(0)?.contiguous()?;
             let mut state = shared.state.lock().unwrap();
+            if !state.awaits(slot, expert) {
+                return Ok(());
+            }
             gate_up.slice_set(&expert_gate_up, 0, slot)?;
             down.slice_set(&expert_down, 0, slot)?;
             state.publish(slot, expert);
@@ -383,6 +447,9 @@ fn run_fill(job: &FillJob) -> Result<()> {
             let mut staging = staging.borrow_mut();
             quantized.stage(expert, device, &mut staging)?;
             let mut state = shared.state.lock().unwrap();
+            if !state.awaits(slot, expert) {
+                return Ok(());
+            }
             let staging = staging.as_mut().expect("staged above");
             quantized.write(slot, expert, job.evicted, device, staging)?;
             state.publish(slot, expert);
@@ -418,6 +485,8 @@ struct HotPair {
 #[derive(Clone, Copy)]
 pub(super) struct HotCacheShape {
     pub layer_bytes: usize,
+    // Bound of an elastic cache: its slots fit here, `layer_bytes` of them get VRAM at first.
+    pub max_layer_bytes: usize,
     pub num_experts: usize,
     pub inter: usize,
     pub hidden: usize,
@@ -451,17 +520,23 @@ impl HotExpertCache {
             sources,
             #[cfg(feature = "rocm")]
             quantized,
+            #[cfg(feature = "rocm")]
+            crate::moe::elastic::enabled(),
         )
     }
 
+    /// An elastic cache (quantized slots only) reserves address space for the slots of
+    /// `max_layer_bytes` and backs those of `layer_bytes`; the VRAM controller moves the boundary.
     fn build(
         shape: HotCacheShape,
         device: &Device,
         sources: HotSources,
         #[cfg(feature = "rocm")] quantized: Option<[Arc<QTensor>; 3]>,
+        #[cfg(feature = "rocm")] elastic: bool,
     ) -> Result<Option<Self>> {
         let HotCacheShape {
             layer_bytes,
+            max_layer_bytes,
             num_experts,
             inter,
             hidden,
@@ -472,14 +547,31 @@ impl HotExpertCache {
             inter,
             hidden,
         )?;
-        let Some(slots) = crate::moe::cpu_moe::hot_slots(layer_bytes, slot_bytes, num_experts)
-        else {
+        #[cfg(feature = "rocm")]
+        let elastic = elastic && quantized.is_some();
+        #[cfg(not(feature = "rocm"))]
+        let elastic = false;
+        let budget = if elastic {
+            max_layer_bytes
+        } else {
+            layer_bytes
+        };
+        let Some(slots) = crate::moe::cpu_moe::hot_slots(budget, slot_bytes, num_experts) else {
             return Ok(None);
+        };
+        let cap = if elastic {
+            (layer_bytes / slot_bytes).min(slots)
+        } else {
+            slots
         };
         #[cfg(feature = "rocm")]
         let store = match quantized {
             Some(sources) => SlotStore::Quantized(QuantizedSlots {
-                set: SlotSet::like(&sources, slots, device)?,
+                set: if elastic {
+                    SlotSet::elastic(&sources, slots, cap, device)?
+                } else {
+                    SlotSet::like(&sources, slots, device)?
+                },
                 sources,
                 remap: SlotRemap::new(num_experts, device)?,
             }),
@@ -492,9 +584,13 @@ impl HotExpertCache {
             #[cfg(feature = "rocm")]
             SlotStore::Quantized(q) => format!("{:?}", q.sources[0].dtype()),
         };
-        mistralrs_quant::log::once_log_info(format!(
-            "MoE expert hot cache: {slots} {kind} slots per layer of {slot_bytes} bytes"
-        ));
+        mistralrs_quant::log::once_log_info(if elastic {
+            format!(
+                "MoE expert hot cache: elastic, up to {slots} {kind} slots per layer of {slot_bytes} bytes, {cap} in VRAM at start"
+            )
+        } else {
+            format!("MoE expert hot cache: {slots} {kind} slots per layer of {slot_bytes} bytes")
+        });
         let shared = Arc::new(HotShared {
             state: Mutex::new(HotState {
                 slot_kind: vec![HotSlot::Empty; slots],
@@ -504,6 +600,7 @@ impl HotExpertCache {
                 use_count: vec![0; num_experts],
                 tick: 0,
                 routed_steps: 0,
+                cap,
             }),
             store,
             sources,
@@ -511,8 +608,15 @@ impl HotExpertCache {
             inter,
             hidden,
             slots,
+            #[cfg(feature = "rocm")]
+            slot_bytes,
             num_experts,
         });
+        #[cfg(feature = "rocm")]
+        if elastic {
+            ELASTIC_CACHES.lock().unwrap().push(Arc::downgrade(&shared));
+            crate::moe::elastic::start();
+        }
         Ok(Some(Self { shared }))
     }
 
@@ -625,16 +729,9 @@ impl HotExpertCache {
             // slots are free; evicting a warm slot for a possibly one-off
             // expert needs the stronger use-count gate.
             if let Some(slot) =
-                (0..self.shared.slots).find(|&s| matches!(state.slot_kind[s], HotSlot::Empty))
+                (0..state.cap).find(|&s| matches!(state.slot_kind[s], HotSlot::Empty))
             {
-                state.slot_kind[slot] = HotSlot::Filling;
-                state.slot_expert[slot] = e as u32;
-                let _ = cache_sender().send(CacheMsg::Fill(FillJob {
-                    shared: self.shared.clone(),
-                    slot,
-                    expert: e,
-                    evicted: None,
-                }));
+                self.queue_fill(state, slot, e, None);
                 fills += 1;
                 continue;
             }
@@ -644,7 +741,7 @@ impl HotExpertCache {
             // All slots busy: evict the filled slot routed least lately (the LRU one among
             // ties), and only for an expert routed more. An LRU swap on every miss uploaded
             // most of the misses of each step and kept the stream busy with the copies.
-            let victim = (0..self.shared.slots)
+            let victim = (0..state.cap)
                 .filter(|&s| matches!(state.slot_kind[s], HotSlot::Filled))
                 .min_by_key(|&s| {
                     let count = state.use_count[state.slot_expert[s] as usize];
@@ -657,17 +754,111 @@ impl HotExpertCache {
                 if old_expert != u32::MAX {
                     state.slot_of_expert[old_expert as usize] = None;
                 }
-                state.slot_kind[slot] = HotSlot::Filling;
-                state.slot_expert[slot] = e as u32;
-                let _ = cache_sender().send(CacheMsg::Fill(FillJob {
-                    shared: self.shared.clone(),
-                    slot,
-                    expert: e,
-                    evicted: (old_expert != u32::MAX).then_some(old_expert as usize),
-                }));
+                let evicted = (old_expert != u32::MAX).then_some(old_expert as usize);
+                self.queue_fill(state, slot, e, evicted);
                 fills += 1;
             }
         }
+    }
+
+    fn queue_fill(&self, state: &mut HotState, slot: usize, expert: usize, evicted: Option<usize>) {
+        state.slot_kind[slot] = HotSlot::Filling;
+        state.slot_expert[slot] = u32::try_from(expert).expect("expert ids fit u32");
+        let _ = cache_sender().send(CacheMsg::Fill(FillJob {
+            shared: self.shared.clone(),
+            slot,
+            expert,
+            evicted,
+        }));
+    }
+
+    /// Queues fills of the most routed experts that have no slot into the empty slots.
+    #[cfg(feature = "rocm")]
+    fn refill(&self, state: &mut HotState) {
+        let mut slotted = vec![false; self.shared.num_experts];
+        for (slot, &expert) in state.slot_expert.iter().enumerate().take(state.cap) {
+            if expert != u32::MAX && !matches!(state.slot_kind[slot], HotSlot::Empty) {
+                slotted[expert as usize] = true;
+            }
+        }
+        let mut wanted = (0..self.shared.num_experts)
+            .filter(|&e| !slotted[e] && state.use_count[e] > 0)
+            .collect::<Vec<_>>();
+        wanted.sort_unstable_by_key(|&e| std::cmp::Reverse(state.use_count[e]));
+        let empty = (0..state.cap)
+            .filter(|&s| matches!(state.slot_kind[s], HotSlot::Empty))
+            .collect::<Vec<_>>();
+        for (slot, expert) in empty.into_iter().zip(wanted) {
+            self.queue_fill(state, slot, expert, None);
+        }
+    }
+}
+
+#[cfg(feature = "rocm")]
+static ELASTIC_CACHES: Mutex<Vec<std::sync::Weak<HotShared>>> = Mutex::new(Vec::new());
+
+/// The live elastic caches, one per layer whose experts are in RAM.
+#[cfg(feature = "rocm")]
+pub(crate) fn elastic_layers() -> Vec<ElasticLayer> {
+    let mut caches = ELASTIC_CACHES.lock().unwrap();
+    caches.retain(|cache| cache.strong_count() > 0);
+    caches
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .map(ElasticLayer)
+        .collect()
+}
+
+/// One layer's elastic hot cache, as the VRAM controller drives it.
+#[cfg(feature = "rocm")]
+pub(crate) struct ElasticLayer(Arc<HotShared>);
+
+#[cfg(feature = "rocm")]
+impl ElasticLayer {
+    pub(crate) fn slot_bytes(&self) -> usize {
+        self.0.slot_bytes
+    }
+
+    pub(crate) fn max_slots(&self) -> usize {
+        self.0.slots
+    }
+
+    pub(crate) fn cap(&self) -> usize {
+        self.0.state.lock().unwrap().cap
+    }
+
+    pub(crate) fn device(&self) -> &Device {
+        &self.0.device
+    }
+
+    /// Lets slots `0..cap` take experts. Growing maps their VRAM and queues fills of the most
+    /// routed experts; shrinking empties the slots past `cap`, sends their experts to the CPU in
+    /// the remap tables the decode graphs read and releases their VRAM. Returns the VRAM bytes
+    /// the slots now hold.
+    ///
+    /// The caller holds the exclusive device window: no capture and no step may be in flight.
+    pub(crate) fn resize(&self, cap: usize) -> Result<usize> {
+        let shared = &self.0;
+        let SlotStore::Quantized(quantized) = &shared.store else {
+            candle_core::bail!("only quantized hot slots are elastic");
+        };
+        let cap = cap.min(shared.slots);
+        let mut state = shared.state.lock().unwrap();
+        if cap < state.cap {
+            state.shrink_to(cap);
+            let stream = shared.device.as_hip_device()?.cuda_stream();
+            quantized.remap.upload(&state, &stream)?;
+            return quantized.set.map_slots(cap);
+        }
+        let bytes = quantized.set.map_slots(cap)?;
+        if cap > state.cap {
+            state.cap = cap;
+            HotExpertCache {
+                shared: shared.clone(),
+            }
+            .refill(&mut state);
+        }
+        Ok(bytes)
     }
 }
 
@@ -767,6 +958,17 @@ mod tests {
         quantized: bool,
         hip: &Device,
     ) -> Result<Arc<HotExpertCache>> {
+        filled_cache(d, sources, slots, quantized, false, hip)
+    }
+
+    fn filled_cache(
+        d: Dims,
+        sources: &HotSources,
+        slots: usize,
+        quantized: bool,
+        elastic: bool,
+        hip: &Device,
+    ) -> Result<Arc<HotExpertCache>> {
         let stacks = quantized.then(|| quantized_sources(hip, sources)).flatten();
         assert_eq!(
             stacks.is_some(),
@@ -776,15 +978,20 @@ mod tests {
         let slot = slot_bytes(stacks.as_ref(), d.inter, d.hidden)?;
         let shape = HotCacheShape {
             layer_bytes: slots * slot,
+            max_layer_bytes: slots * slot,
             num_experts: d.experts,
             inter: d.inter,
             hidden: d.hidden,
         };
-        let cache = HotExpertCache::build(shape, hip, copy(sources), stacks)?
+        let cache = HotExpertCache::build(shape, hip, copy(sources), stacks, elastic)?
             .expect("the budget holds the slots");
         assert_eq!(cache.shared.slots, slots);
         for expert in 0..slots {
-            cache.shared.state.lock().unwrap().slot_kind[expert] = HotSlot::Filling;
+            {
+                let mut state = cache.shared.state.lock().unwrap();
+                state.slot_kind[expert] = HotSlot::Filling;
+                state.slot_expert[expert] = u32::try_from(expert).expect("expert ids fit u32");
+            }
             run_fill(&FillJob {
                 shared: cache.shared.clone(),
                 slot: expert,
@@ -914,6 +1121,62 @@ mod tests {
             assert!(b_cpu < bound, "BF16 slots vs CPU experts: {b_cpu}");
             assert!(q_b < bound, "Q4_K vs BF16 slots: {q_b}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn elastic_slots_shrink_and_grow_under_the_captured_tables() -> Result<()> {
+        // Several 1 MiB chunks per stack, so a resize moves real VRAM.
+        const D: Dims = Dims {
+            experts: 8,
+            topk: 2,
+            inter: 512,
+            hidden: 2048,
+        };
+        const FILL_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+        let hip = Device::new_hip(0)?;
+        let sources = sources(D)?;
+        let cold = cold(&sources);
+        let r = routed(D, 1, &hip)?;
+        let (cpu, gpu) = (on_cpu(D, &cold, &r)?, on_gpu(D, &sources, &r)?);
+        let cache = filled_cache(D, &sources, D.experts, true, true, &hip)?;
+        let layer = ElasticLayer(cache.shared.clone());
+        cache.shared.state.lock().unwrap().use_count.fill(1);
+        let full = layer.resize(D.experts)?;
+        let mut mapped = full;
+        for cap in [D.experts / 2, 0] {
+            let shrunk = layer.resize(cap)?;
+            assert!(
+                shrunk < mapped,
+                "{cap} slots keep {shrunk} of {mapped} bytes"
+            );
+            mapped = shrunk;
+            let ys = served_on_device(D, &cache, &cold, &r)?;
+            let rel = relative(&ys, &cpu)?;
+            assert!(rel < 0.05, "{cap} slots vs CPU experts: {rel}");
+        }
+
+        assert_eq!(layer.resize(D.experts)?, full);
+        let start = std::time::Instant::now();
+        while cache
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .slot_of_expert
+            .iter()
+            .any(Option::is_none)
+        {
+            assert!(
+                start.elapsed() < FILL_WAIT,
+                "the regrown slots were not refilled"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        hip.synchronize()?;
+        let ys = served_on_device(D, &cache, &cold, &r)?;
+        let rel = relative(&ys, &gpu)?;
+        assert!(rel < 1e-4, "refilled slots vs GPU experts: {rel}");
         Ok(())
     }
 

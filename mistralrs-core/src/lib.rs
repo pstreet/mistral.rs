@@ -166,7 +166,10 @@ mod models;
 mod paged_attention;
 pub use host_embedding::set_cpu_embeddings;
 pub use kv_cache::{no_kv_offload, set_no_kv_offload};
-pub use moe::{cpu_moe_layers, set_cpu_moe_layers, set_expert_hot_cache_bytes, CPU_MOE_ALL_LAYERS};
+pub use moe::{
+    cpu_moe_layers, set_cpu_moe_layers, set_elastic_hot_cache, set_expert_hot_cache_bytes,
+    CPU_MOE_ALL_LAYERS,
+};
 pub use vision_models::qwen4_exp::set_cpu_ple;
 mod perf_flags;
 mod phase_profile;
@@ -1930,6 +1933,7 @@ impl MistralRs {
             // Reset logger counters so the dummy run doesn't pollute stats
             engine_instance.logger.reset();
         }
+        moe::elastic::model_loaded();
 
         // Create engines map with the first engine
         let seed_category = engine_instance.category.clone();
