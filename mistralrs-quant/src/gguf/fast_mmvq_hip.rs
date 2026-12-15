@@ -1137,11 +1137,16 @@ mod tests {
         // batch. Small-shape tests pass while these sizes NaN in serving.
         let hip = Device::new_hip(0)?;
         const K: usize = 2048;
-        let cases: [(GgmlDType, usize, usize); 4] = [
+        // The last four run the RDNA3 few-warp geometry: one warp from 4096 blocks, two below.
+        let cases: [(GgmlDType, usize, usize); 8] = [
             (GgmlDType::Q4K, 4096, 2048),
             (GgmlDType::Q4K, 2048, 2048),
             (GgmlDType::Q6K, 512, 2048),
             (GgmlDType::Q5K, 2048, 2048),
+            (GgmlDType::Q5K, 12288, 2048),
+            (GgmlDType::Q4K, 8192, 2048),
+            (GgmlDType::Q6K, 8192, 256),
+            (GgmlDType::Q6K, 512, 256),
         ];
         for (dtype, rows, k) in cases {
             let w = Arc::new(QTensor::quantize_onto(

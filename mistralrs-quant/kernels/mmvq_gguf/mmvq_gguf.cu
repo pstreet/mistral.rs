@@ -21,12 +21,16 @@
 #define MMVQ_FUSED_QKV_PACKED_MIN_ROW_RATIO 2
 
 // Single-column rows of at most this many columns run on 2 warps on RDNA3
-// discrete GPUs (MMVQ_RDNA3, set by build.rs for gfx110x). A Q4_K row of
-// K <= 4096 has <= 16 superblocks: 8 warps leave half the lanes idle and keep
-// too few loads in flight. gfx1102, GB/s from DRAM: 2048x2048 111 -> 147,
-// 3584x3584 168 -> 188, fused qkv 2560x2048 115 -> 159; Q6_K and Q8_0 were
-// neutral or slower, K > 4096 slower. 0 keeps the default geometry and a
+// discrete GPUs (MMVQ_RDNA3, set by build.rs for gfx110x), 1 warp once the grid
+// has MMVQ_ONE_WARP_MIN_BLOCKS blocks. A Q4_K row of K <= 4096 has <= 16
+// superblocks: 8 warps leave half the lanes idle and keep too few loads in
+// flight. gfx1102, GB/s from DRAM: 2048x2048 111 -> 147, 3584x3584 168 -> 188,
+// fused qkv 2560x2048 115 -> 159, 12288x2048 194 -> 200 (1 warp). Q5_K
+// 12288x2048 147 -> 225 (1 warp), 2048x2048 124 -> 157 (2 warps); Q6_K rows of
+// one superblock (8192x256) 50 -> 145 (1 warp). Q6_K and Q8_0 rows of K >= 2048
+// were neutral or slower, K > 4096 slower. 0 keeps the default geometry and a
 // constant warp count (reading it from the launch cost 5-7% on small rows).
+#define MMVQ_ONE_WARP_MIN_BLOCKS 4096
 #define MMVQ_RDNA3_FEW_WARPS_MAX_COLS_q4_0 0
 #define MMVQ_RDNA3_FEW_WARPS_MAX_COLS_q4_1 0
 #define MMVQ_RDNA3_FEW_WARPS_MAX_COLS_q5_0 0
@@ -39,8 +43,13 @@
 #else
 #define MMVQ_RDNA3_FEW_WARPS_MAX_COLS_q4_k 0
 #endif
+#if defined(MMVQ_RDNA3)
+#define MMVQ_RDNA3_FEW_WARPS_MAX_COLS_q5_k 4096
+#define MMVQ_RDNA3_FEW_WARPS_MAX_COLS_q6_k 512
+#else
 #define MMVQ_RDNA3_FEW_WARPS_MAX_COLS_q5_k 0
 #define MMVQ_RDNA3_FEW_WARPS_MAX_COLS_q6_k 0
+#endif
 #define MMVQ_RDNA3_FEW_WARPS_MAX_COLS_iq3_xxs 0
 #define MMVQ_RDNA3_FEW_WARPS_MAX_COLS_iq3_s 0
 #define MMVQ_RDNA3_FEW_WARPS_MAX_COLS_iq4_nl 0
@@ -736,9 +745,10 @@ vec_dot_q6_K_q8_1(const void *__restrict__ vbq,
 // Host: warps for a single-column launch (see MMVQ_RDNA3_FEW_WARPS_MAX_COLS_*).
 static inline unsigned int mmvq_single_col_nwarps(unsigned int default_nwarps,
                                                   int few_warps_max_cols,
-                                                  int ncols_x) {
+                                                  int ncols_x,
+                                                  unsigned int nblocks) {
   if (ncols_x <= few_warps_max_cols) {
-    return 2;
+    return nblocks >= MMVQ_ONE_WARP_MIN_BLOCKS ? 1 : 2;
   }
   return default_nwarps;
 }
@@ -1458,7 +1468,7 @@ mmvq_gguf_quantize_q8_1_f32(const float *__restrict__ x, void *__restrict__ vy,
     if (b_size == 1) {                                                         \
       nwarps = mmvq_single_col_nwarps(                                         \
           MMVQ_NWARPS_SINGLE_COL_PLAIN,                                        \
-          MMVQ_RDNA3_FEW_WARPS_MAX_COLS_##tag, ncols_x);                       \
+          MMVQ_RDNA3_FEW_WARPS_MAX_COLS_##tag, ncols_x, nblocks);               \
     } else if (b_size <= 4) {                                                  \
       nwarps = 4;                                                              \
     } else {                                                                   \
@@ -1527,7 +1537,7 @@ mmvq_gguf_quantize_q8_1_f32(const float *__restrict__ x, void *__restrict__ vy,
     if (b_size == 1) {                                                         \
       nwarps = mmvq_single_col_nwarps(                                         \
           MMVQ_NWARPS_SINGLE_COL_FUSED_GLU,                                    \
-          MMVQ_RDNA3_FEW_WARPS_MAX_COLS_##tag, ncols_x);                       \
+          MMVQ_RDNA3_FEW_WARPS_MAX_COLS_##tag, ncols_x, nblocks);               \
     } else {                                                                   \
       nwarps = 2;                                                              \
     }                                                                          \
@@ -1606,7 +1616,7 @@ mmvq_gguf_quantize_q8_1_f32(const float *__restrict__ x, void *__restrict__ vy,
     if (b_size == 1) {                                                         \
       nwarps = mmvq_single_col_nwarps(                                         \
           MMVQ_NWARPS_SINGLE_COL_FUSED_QKV,                                    \
-          MMVQ_RDNA3_FEW_WARPS_MAX_COLS_##tag, ncols_x);                       \
+          MMVQ_RDNA3_FEW_WARPS_MAX_COLS_##tag, ncols_x, nblocks);               \
     } else if (b_size <= 4) {                                                  \
       nwarps = 4;                                                              \
     } else {                                                                   \
