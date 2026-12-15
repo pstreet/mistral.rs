@@ -942,14 +942,21 @@ extern "C" int vmajor_grouped_warp_gated_delta_rule_recurrence(
 //
 // Shared memory holds:
 //   k_chunk[BT * BK]  -- key vectors for current chunk
-//   kk_dot[BT * BT]   -- dot(k[i], k[j]) lower-triangular matrix
+//   kk_dot[BT * BT]   -- beta[i] * dot(k[i], k[j]) * exp(gcum[i] - gcum[j]) for j < i, then
+//                        dot(q[i], k[j]) for j <= i
 //   gcum[BT]           -- cumulative sum of g within chunk
-//   beta_s[BT]         -- beta values for chunk
-//   q_buf[BK]          -- q vector (loaded one row at a time)
+//   beta_s[BT]         -- beta values for chunk, then exp(g_total - gcum[t])
+//   decay[BT*(BT+1)/2] -- exp(gcum[i] - gcum[j]) for j <= i, packed by rows
+// The terms every V-column shares are computed once per chunk with the expressions each column
+// used to evaluate itself, so the results are unchanged bit for bit.
 //
 // q,k: [BH, S, K]  v: [BH, S, V]  g,beta: [BH, S]
 // state: [BH, K, V] or [BH, V, K] (in/out)  output: [BH, S, V]
 // ============================================================================
+
+template <int BT, int BK> constexpr size_t chunked_gdn_smem_bytes() {
+  return (BT * BK + BT * BT + 2 * BT + BT * (BT + 1) / 2) * sizeof(float);
+}
 
 template <typename StateT, int BT, int BK, int BV, bool VALUE_MAJOR = false>
 __global__ void
@@ -997,7 +1004,7 @@ chunked_gated_delta_rule_kernel(const float *__restrict__ q,    // [BH, S, K]
   float *kk_dot = smem + BT * BK;         // [BT * BT]
   float *gcum = smem + BT * BK + BT * BT; // [BT]
   float *beta_s = gcum + BT;              // [BT]
-  float *q_buf = beta_s + BT;             // [BK]
+  float *decay = beta_s + BT;             // [BT * (BT + 1) / 2]
 
   // Load state column into registers
   float s[BK];
@@ -1040,17 +1047,21 @@ chunked_gated_delta_rule_kernel(const float *__restrict__ q,    // [BH, S, K]
       __syncthreads();
     }
 
-    // === Phase 2: Compute kk_dot[i][j] = dot(k[i], k[j]) for j < i ===
-    // Only lower-triangular entries needed (strictly lower)
+    // === Phase 2: the decays exp(gcum[i] - gcum[j]) for j <= i, and the
+    // forward-substitution weights beta[i] * dot(k[i], k[j]) * decay for j < i ===
     for (int idx = tid; idx < chunk_len * chunk_len; idx += BV) {
       int i = idx / chunk_len;
       int j = idx % chunk_len;
-      if (j < i) {
-        float dot = 0.0f;
-        for (int d = 0; d < BK; d++) {
-          dot = __fmaf_rn(k_chunk[i * BK + d], k_chunk[j * BK + d], dot);
+      if (j <= i) {
+        float decay_ij = expf(gcum[i] - gcum[j]);
+        decay[i * (i + 1) / 2 + j] = decay_ij;
+        if (j < i) {
+          float dot = 0.0f;
+          for (int d = 0; d < BK; d++) {
+            dot = __fmaf_rn(k_chunk[i * BK + d], k_chunk[j * BK + d], dot);
+          }
+          kk_dot[i * BT + j] = beta_s[i] * dot * decay_ij;
         }
-        kk_dot[i * BT + j] = dot;
       }
     }
     __syncthreads();
@@ -1073,50 +1084,61 @@ chunked_gated_delta_rule_kernel(const float *__restrict__ q,    // [BH, S, K]
 
       // Subtract lower-triangular contributions (intra-chunk)
       for (int j = 0; j < i; j++) {
-        float a_ij = beta_i * kk_dot[i * BT + j] * expf(gcum[i] - gcum[j]);
-        rhs -= a_ij * delta[j];
+        rhs -= kk_dot[i * BT + j] * delta[j];
       }
       delta[i] = rhs;
     }
+    __syncthreads();
+
+    // === Phase 4a: dot(q[i], k[j]) for j <= i, shared by every V-column ===
+    for (int idx = tid; idx < chunk_len * chunk_len; idx += BV) {
+      int i = idx / chunk_len;
+      int j = idx % chunk_len;
+      if (j <= i) {
+        const float *q_i = q_bh + (size_t)(chunk_start + i) * BK;
+        float qk_dot = 0.0f;
+        for (int d = 0; d < BK; d++) {
+          qk_dot = __fmaf_rn(q_i[d], k_chunk[j * BK + d], qk_dot);
+        }
+        kk_dot[i * BT + j] = qk_dot;
+      }
+    }
+    __syncthreads();
 
     // === Phase 4: Output computation (per V-column) ===
     for (int i = 0; i < chunk_len; i++) {
-      // Cooperatively load q[i] into shared
-      for (int j = tid; j < BK; j += BV) {
-        q_buf[j] = q_bh[(chunk_start + i) * BK + j];
-      }
-      __syncthreads();
-
+      // Every thread reads the same row: one broadcast load, no barrier.
+      const float *q_i = q_bh + (size_t)(chunk_start + i) * BK;
       float decay_i = expf(gcum[i]);
 
       // Inter-chunk contribution: q[i] @ (state * decay)
       float o_val = 0.0f;
 #pragma unroll
       for (int d = 0; d < BK; d++) {
-        o_val = __fmaf_rn(q_buf[d], s[d] * decay_i, o_val);
+        o_val = __fmaf_rn(q_i[d], s[d] * decay_i, o_val);
       }
 
       // Intra-chunk contribution: sum_{j<=i} dot(q[i], k[j]) * delta[j] *
       // exp(gcum[i] - gcum[j])
+      const float *decay_i_row = decay + i * (i + 1) / 2;
       for (int j = 0; j <= i; j++) {
-        float qk_dot = 0.0f;
-        for (int d = 0; d < BK; d++) {
-          qk_dot = __fmaf_rn(q_buf[d], k_chunk[j * BK + d], qk_dot);
-        }
-        o_val += qk_dot * delta[j] * expf(gcum[i] - gcum[j]);
+        o_val += kk_dot[i * BT + j] * delta[j] * decay_i_row[j];
       }
 
       out_bh[(chunk_start + i) * v_dim + v_idx] = gdn_clamp_out(o_val);
-      __syncthreads();
     }
 
     // === Phase 5: State update for next chunk ===
     float g_total = gcum[chunk_len - 1];
+    if (tid < chunk_len) {
+      beta_s[tid] = expf(g_total - gcum[tid]);
+    }
+    __syncthreads();
 #pragma unroll
     for (int d = 0; d < BK; d++) {
       float s_new = s[d] * expf(g_total);
       for (int t = 0; t < chunk_len; t++) {
-        s_new += k_chunk[t * BK + d] * delta[t] * expf(g_total - gcum[t]);
+        s_new += k_chunk[t * BK + d] * delta[t] * beta_s[t];
       }
       s[d] = s_new;
     }
@@ -1135,6 +1157,23 @@ chunked_gated_delta_rule_kernel(const float *__restrict__ q,    // [BH, S, K]
   }
 }
 
+template <typename StateT, int BT, int BK, int BV, bool VALUE_MAJOR>
+void launch_chunked_kernel(const float *q, const float *k, const float *v,
+                           const float *g, const float *beta, StateT *state,
+                           float *output, int bh, int seq_len, int v_dim,
+                           const int32_t *slot_indices, int num_heads,
+                           cudaStream_t stream) {
+  const size_t smem = chunked_gdn_smem_bytes<BT, BK>();
+  auto kernel = chunked_gated_delta_rule_kernel<StateT, BT, BK, BV, VALUE_MAJOR>;
+  cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                       smem);
+  dim3 grid((v_dim + BV - 1) / BV, bh);
+  dim3 block(BV);
+  kernel<<<grid, block, smem, stream>>>(q, k, v, g, beta, state, output,
+                                        seq_len, v_dim, slot_indices,
+                                        num_heads);
+}
+
 template <typename StateT, bool VALUE_MAJOR = false>
 void launch_chunked_gated_delta_rule_recurrence(
     const float *q, const float *k, const float *v, const float *g,
@@ -1142,39 +1181,21 @@ void launch_chunked_gated_delta_rule_recurrence(
     int k_dim, int v_dim, const int32_t *slot_indices, int num_heads,
     cudaStream_t stream) {
   if (k_dim == 128) {
-    constexpr int BT = 64;
-    constexpr int BK = 128;
-    constexpr int BV = 64;
-    // Shared memory: BT*BK + BT*BT + BT + BT + BK floats
-    size_t smem = (BT * BK + BT * BT + 2 * BT + BK) * sizeof(float);
-
-    // Request extended shared memory
-    auto kernel =
-        chunked_gated_delta_rule_kernel<StateT, BT, BK, BV, VALUE_MAJOR>;
-    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         smem);
-
-    dim3 grid((v_dim + BV - 1) / BV, bh);
-    dim3 block(BV);
-    kernel<<<grid, block, smem, stream>>>(q, k, v, g, beta, state, output,
-                                          seq_len, v_dim, slot_indices,
-                                          num_heads);
+    // A block of 128 V-columns computes the terms the columns share once per head; the block
+    // only takes whole tiles, since its cooperative loads need every thread.
+    if (v_dim % 128 == 0) {
+      launch_chunked_kernel<StateT, 64, 128, 128, VALUE_MAJOR>(
+          q, k, v, g, beta, state, output, bh, seq_len, v_dim, slot_indices,
+          num_heads, stream);
+    } else {
+      launch_chunked_kernel<StateT, 64, 128, 64, VALUE_MAJOR>(
+          q, k, v, g, beta, state, output, bh, seq_len, v_dim, slot_indices,
+          num_heads, stream);
+    }
   } else if (k_dim == 64) {
-    constexpr int BT = 64;
-    constexpr int BK = 64;
-    constexpr int BV = 64;
-    size_t smem = (BT * BK + BT * BT + 2 * BT + BK) * sizeof(float);
-
-    auto kernel =
-        chunked_gated_delta_rule_kernel<StateT, BT, BK, BV, VALUE_MAJOR>;
-    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         smem);
-
-    dim3 grid((v_dim + BV - 1) / BV, bh);
-    dim3 block(BV);
-    kernel<<<grid, block, smem, stream>>>(q, k, v, g, beta, state, output,
-                                          seq_len, v_dim, slot_indices,
-                                          num_heads);
+    launch_chunked_kernel<StateT, 64, 64, 64, VALUE_MAJOR>(
+        q, k, v, g, beta, state, output, bh, seq_len, v_dim, slot_indices,
+        num_heads, stream);
   } else if constexpr (!VALUE_MAJOR) {
     launch_gated_delta_rule_recurrence(q, k, v, g, beta, state, output, bh,
                                        seq_len, k_dim, v_dim, slot_indices,
@@ -1216,7 +1237,7 @@ cudaError_t launch_vmajor_chunked_gated_delta_rule_recurrence(
   constexpr int BT = 64;
   constexpr int BK = 128;
   constexpr int BV = 64;
-  const size_t smem = (BT * BK + BT * BT + 2 * BT + BK) * sizeof(float);
+  const size_t smem = chunked_gdn_smem_bytes<BT, BK>();
   auto kernel = chunked_gated_delta_rule_kernel<StateT, BT, BK, BV, true>;
   const cudaError_t attribute_status = cudaFuncSetAttribute(
       kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
