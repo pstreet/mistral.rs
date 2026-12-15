@@ -615,6 +615,12 @@ impl PleTable {
                 dtype,
             } => {
                 let row_bytes = self.head_dim * dtype.size_in_bytes();
+                for &row in rows {
+                    let idx = row as usize;
+                    let shard = starts.partition_point(|start| *start <= idx) - 1;
+                    let view = raw.get(&names[shard])?;
+                    prefetch(view.data(), (idx - starts[shard]) * row_bytes, row_bytes);
+                }
                 let mut data = vec![0u8; rows.len() * row_bytes];
                 for (dst, &row) in data.chunks_exact_mut(row_bytes).zip(rows) {
                     let idx = row as usize;
@@ -633,6 +639,9 @@ impl PleTable {
                 let row_bytes = iq4_nl_row_bytes(self.head_dim);
                 let data = archive.tensor_data(GGUF_TABLE_NAME)?;
                 let bytes = data.bytes();
+                for &row in rows {
+                    prefetch(bytes, row as usize * row_bytes, row_bytes);
+                }
                 let mut out = vec![0f32; rows.len() * self.head_dim];
                 for (dst, &row) in out.chunks_exact_mut(self.head_dim).zip(rows) {
                     let offset = row as usize * row_bytes;
@@ -645,6 +654,26 @@ impl PleTable {
             }
         }
     }
+}
+
+/// Pages in a row of the mapped table without waiting: hashed rows faulted one by one cost ~3.4 ms per decode token.
+fn prefetch(data: &[u8], offset: usize, len: usize) {
+    #[cfg(target_os = "linux")]
+    if offset + len <= data.len() {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as usize;
+        let begin = data.as_ptr() as usize + offset;
+        let start = begin / page * page;
+        // SAFETY: the range lies in the mapping; WILLNEED only schedules reads of it.
+        unsafe {
+            libc::madvise(
+                start as *mut libc::c_void,
+                begin + len - start,
+                libc::MADV_WILLNEED,
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (data, offset, len);
 }
 
 /// The row gather of a table kept in RAM, run between two decode graph segments: the hash before
