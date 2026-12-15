@@ -163,21 +163,8 @@ pub static GEMV_CONTROLLER: LazyLock<GemvController> = LazyLock::new(|| GemvCont
 /// - K dimension is even (required for vectorized loads)
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub fn should_use_gemv(x: &Tensor, w: &Tensor) -> bool {
-    // Solo-rocm: no gemv route on the hip role - plain GEMM serves
-    // unquantized linear there.
     #[cfg(all(feature = "rocm", not(feature = "cuda")))]
-    {
-        static GEMV_HIP_FALLBACK_LOG: std::sync::Once = std::sync::Once::new();
-        if x.device().is_cuda() {
-            GEMV_HIP_FALLBACK_LOG.call_once(|| {
-                tracing::warn!(
-                    "solo-rocm builds have no gemv route on the hip role; unquantized linear falls back to plain GEMM"
-                );
-            });
-        }
-        let _ = (x, w);
-        return false;
-    }
+    return GEMV_CONTROLLER.is_enabled() && hip_gemv::eligible(x, w);
     // In dual builds the Device::Cuda match below is the role filter:
     // hip tensors fall through to plain GEMM on the AMD role.
     #[cfg(feature = "cuda")]
@@ -251,10 +238,174 @@ pub fn should_use_gemv(_x: &candle_core::Tensor, _w: &candle_core::Tensor) -> bo
 /// # Returns
 /// * Output tensor [B, M]
 #[cfg(all(feature = "rocm", not(feature = "cuda")))]
-pub fn gemv(_x: &Tensor, _w: &Tensor, _bias: Option<&Tensor>) -> Result<Tensor> {
-    candle_core::bail!(
-        "gemv is not available on the hip role; should_use_gemv gates it off and unquantized linear falls back to plain GEMM"
-    )
+pub fn gemv(x: &Tensor, w: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
+    hip_gemv::gemv(x, w, bias)
+}
+
+/// gfx1102: a decode-sized hipBLAS GEMM costs ~48 us whatever its size, this kernel 3-8 us.
+#[cfg(all(feature = "rocm", not(feature = "cuda")))]
+mod hip_gemv {
+    use std::ffi::c_void;
+
+    use candle_core::hip_backend::{cudarc::driver::DeviceRepr, CudaDType, CudaStorage};
+    use candle_core::{DType, Device, Result, Shape, Storage, Tensor};
+    use half::{bf16, f16};
+
+    use super::{ffi, MAX_GEMV_BATCH_SIZE};
+    use crate::utils::{hip_slice_ptr_mut_on_stream, hip_slice_ptr_on_stream};
+
+    fn batch_size(x: &Tensor) -> usize {
+        x.dims()[..x.rank().saturating_sub(1)]
+            .iter()
+            .product::<usize>()
+            .max(1)
+    }
+
+    pub(super) fn eligible(x: &Tensor, w: &Tensor) -> bool {
+        let Ok((_, k)) = w.dims2() else {
+            return false;
+        };
+        x.device().is_hip()
+            && w.device().same_device(x.device())
+            && matches!(x.dtype(), DType::BF16 | DType::F16 | DType::F32)
+            && x.dtype() == w.dtype()
+            && w.is_contiguous()
+            && x.dims().last() == Some(&k)
+            // The kernel loads pairs: an odd K misaligns every other row.
+            && k % 2 == 0
+            && batch_size(x) <= MAX_GEMV_BATCH_SIZE
+    }
+
+    pub(super) fn gemv(x: &Tensor, w: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
+        let (m, k) = w.dims2()?;
+        let batch = batch_size(x);
+        let mut dims = x.dims().to_vec();
+        *dims.last_mut().expect("a linear input has a feature dim") = m;
+        let x = x.contiguous()?;
+        let bias = bias.map(Tensor::contiguous).transpose()?;
+        let (m, k, batch) = (m as i32, k as i32, batch as i32);
+        // SAFETY (all three): live HIP storages of the dtype and shapes `eligible` checked.
+        match x.dtype() {
+            DType::BF16 => run::<bf16>(
+                &x,
+                w,
+                bias.as_ref(),
+                dims.into(),
+                |[w, x, b, y], hb, s| unsafe {
+                    ffi::launch_gemv_bf16(w as _, x as _, b as _, y as _, m, k, batch, hb, s)
+                },
+            ),
+            DType::F16 => run::<f16>(
+                &x,
+                w,
+                bias.as_ref(),
+                dims.into(),
+                |[w, x, b, y], hb, s| unsafe {
+                    ffi::launch_gemv_f16(w as _, x as _, b as _, y as _, m, k, batch, hb, s)
+                },
+            ),
+            DType::F32 => run::<f32>(
+                &x,
+                w,
+                bias.as_ref(),
+                dims.into(),
+                |[w, x, b, y], hb, s| unsafe {
+                    ffi::launch_gemv_f32(w as _, x as _, b as _, y as _, m, k, batch, hb, s)
+                },
+            ),
+            other => candle_core::bail!("gemv does not take {other:?}"),
+        }
+    }
+
+    /// Calls `launch` with the weight, input, bias (0 when absent) and output pointers, the bias flag and the stream.
+    fn run<T: CudaDType + DeviceRepr>(
+        x: &Tensor,
+        w: &Tensor,
+        bias: Option<&Tensor>,
+        out_shape: Shape,
+        launch: impl FnOnce([u64; 4], bool, *mut c_void),
+    ) -> Result<Tensor> {
+        let Device::Hip(dev) = x.device() else {
+            candle_core::bail!("hip gemv takes HIP tensors");
+        };
+        let stream = dev.cuda_stream();
+        let (w_s, w_l) = w.storage_and_layout();
+        let Storage::Hip(w_s) = &*w_s else {
+            candle_core::bail!("hip gemv takes HIP weights");
+        };
+        let (w_ptr, _w_guard) =
+            hip_slice_ptr_on_stream(w_s.as_cuda_slice::<T>()?, w_l.start_offset(), &stream);
+        let (x_s, x_l) = x.storage_and_layout();
+        let Storage::Hip(x_s) = &*x_s else {
+            candle_core::bail!("hip gemv takes HIP inputs");
+        };
+        let (x_ptr, _x_guard) =
+            hip_slice_ptr_on_stream(x_s.as_cuda_slice::<T>()?, x_l.start_offset(), &stream);
+        let bias_parts = bias.map(Tensor::storage_and_layout);
+        let (b_ptr, _b_guard) = match &bias_parts {
+            Some((b_s, b_l)) => {
+                let Storage::Hip(b_s) = &**b_s else {
+                    candle_core::bail!("hip gemv takes a HIP bias");
+                };
+                let (ptr, guard) =
+                    hip_slice_ptr_on_stream(b_s.as_cuda_slice::<T>()?, b_l.start_offset(), &stream);
+                (ptr, Some(guard))
+            }
+            None => (0, None),
+        };
+        // SAFETY: the kernel writes every element before anything reads them.
+        let mut y = unsafe { dev.alloc::<T>(out_shape.elem_count())? };
+        let (y_ptr, y_guard) = hip_slice_ptr_mut_on_stream(&mut y, 0, &stream);
+        launch(
+            [w_ptr, x_ptr, b_ptr, y_ptr],
+            bias.is_some(),
+            stream.cu_stream() as *mut c_void,
+        );
+        drop(y_guard);
+        Ok(Tensor::from((
+            Storage::Hip(CudaStorage::wrap_cuda_slice(y, dev.clone())),
+            out_shape,
+        )))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use candle_core::{DType, Device, Result, Tensor};
+
+        #[test]
+        fn hip_gemv_matches_matmul() -> Result<()> {
+            let hip = Device::new_hip(0)?;
+            for (m, k, batch) in [(256, 2048, 1), (1, 2048, 1), (512, 2048, 3), (6, 64, 8)] {
+                for dtype in [DType::BF16, DType::F16, DType::F32] {
+                    let w = (Tensor::randn(0f32, 0.05, (m, k), &Device::Cpu)?).to_dtype(dtype)?;
+                    let x = Tensor::randn(0f32, 1.0, (batch, k), &Device::Cpu)?.to_dtype(dtype)?;
+                    let b = Tensor::randn(0f32, 1.0, m, &Device::Cpu)?.to_dtype(dtype)?;
+                    let (wd, xd, bd) = (w.to_device(&hip)?, x.to_device(&hip)?, b.to_device(&hip)?);
+                    assert!(super::eligible(&xd, &wd));
+                    let expected = x
+                        .to_dtype(DType::F32)?
+                        .matmul(&w.to_dtype(DType::F32)?.t()?)?
+                        .broadcast_add(&b.to_dtype(DType::F32)?)?;
+                    let got = super::gemv(&xd, &wd, Some(&bd))?
+                        .to_dtype(DType::F32)?
+                        .to_device(&Device::Cpu)?;
+                    let err = (got - &expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                    let scale = expected.abs()?.max_all()?.to_scalar::<f32>()?;
+                    // One output rounding of the dtype, relative to the largest output.
+                    let tol = match dtype {
+                        DType::BF16 => 1e-2,
+                        DType::F16 => 2e-3,
+                        _ => 1e-5,
+                    };
+                    assert!(
+                        err <= tol * scale.max(1.0),
+                        "{dtype:?} {m}x{k} b={batch}: {err} vs {scale}"
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
 }
 #[cfg(feature = "cuda")]
 pub fn gemv(x: &Tensor, w: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {

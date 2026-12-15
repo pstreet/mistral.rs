@@ -168,7 +168,7 @@ impl SparseMoeBlock {
         let moe_gpu = (!self.experts.hops_to_host(xs))
             .then(|| Timer::gpu(Phase::MoeGpu, xs.device()))
             .transpose()?;
-        let router_logits = self.gate.forward(&xs_flat)?;
+        let router_logits = decode_linear(&self.gate, &xs_flat)?;
         let topk = crate::ops::moe_router_topk(
             &router_logits,
             crate::ops::MoeRouterTopKConfig {
@@ -191,8 +191,9 @@ impl SparseMoeBlock {
             timer.stop()?;
         }
         let shared = Timer::gpu(Phase::SharedExpert, xs.device())?;
-        let shared_gate = candle_nn::ops::sigmoid(&self.shared_expert_gate.forward(&xs_flat)?)?
-            .reshape((b_size, seq_len, 1))?;
+        let shared_gate =
+            candle_nn::ops::sigmoid(&decode_linear(&self.shared_expert_gate, &xs_flat)?)?
+                .reshape((b_size, seq_len, 1))?;
         let shared_out = self
             .shared_expert
             .forward(xs)?
@@ -200,6 +201,14 @@ impl SparseMoeBlock {
         shared.stop()?;
         y + shared_out
     }
+}
+
+/// Decode-sized rows through the GEMV kernel: hipBLAS costs a fixed ~48 us per tiny GEMM on gfx1102.
+fn decode_linear(linear: &Linear, xs: &Tensor) -> Result<Tensor> {
+    if mistralrs_quant::should_use_gemv(xs, linear.weight()) {
+        return mistralrs_quant::gemv(xs, linear.weight(), linear.bias());
+    }
+    linear.forward(xs)
 }
 
 enum Mixer {
