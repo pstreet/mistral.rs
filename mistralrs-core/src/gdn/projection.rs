@@ -27,6 +27,20 @@ pub enum GdnInputProjection {
         in_proj_ba: Arc<dyn QuantMethod>,
         merged_qkv_z: Option<crate::ops::MergedDenseProjection>,
     },
+    /// The split layout as a GGUF stores it: `[qkv; z]` and `[b; a]` row-concatenated, one matmul
+    /// each.
+    Packed {
+        qkv_z: crate::ops::MergedDenseProjection,
+        b_a: crate::ops::MergedDenseProjection,
+    },
+}
+
+/// The two outputs of a packed projection.
+fn packed_pair(parts: Vec<Tensor>, what: &str) -> Result<(Tensor, Tensor)> {
+    let [first, second]: [Tensor; 2] = parts.try_into().map_err(|_| {
+        candle_core::Error::msg(format!("packed GDN {what} returned the wrong output count"))
+    })?;
+    Ok((first, second))
 }
 
 impl GdnInputProjection {
@@ -58,6 +72,7 @@ impl GdnInputProjection {
                     || in_proj_z.is_dynamic_lora_active()
                     || in_proj_ba.is_dynamic_lora_active()
             }
+            Self::Packed { .. } => false,
         }
     }
 
@@ -75,6 +90,10 @@ impl GdnInputProjection {
             }
             | Self::SplitQkvzGroupedBa {
                 merged_qkv_z: Some(merged_qkv_z),
+                ..
+            }
+            | Self::Packed {
+                qkv_z: merged_qkv_z,
                 ..
             } => merged_qkv_z.activation_quantization_scheme_for(x),
             _ => None,
@@ -95,6 +114,10 @@ impl GdnInputProjection {
             }
             | Self::SplitQkvzGroupedBa {
                 merged_qkv_z: Some(merged_qkv_z),
+                ..
+            }
+            | Self::Packed {
+                qkv_z: merged_qkv_z,
                 ..
             } => merged_qkv_z.preferred_activation_scale_layout_for(x),
             _ => None,
@@ -189,6 +212,13 @@ impl GdnInputProjection {
                     mixed_qkv, mixed_z, mixed_ba, dims, batch_size, seq_len,
                 )
             }
+            Self::Packed { qkv_z, b_a } => {
+                let (mixed_qkv, mixed_z) = packed_pair(qkv_z.forward(x)?, "QKV/Z")?;
+                let (mixed_b, mixed_a) = packed_pair(b_a.forward(x)?, "B/A")?;
+                GdnProjection::from_split(
+                    mixed_qkv, mixed_z, mixed_b, mixed_a, dims, batch_size, seq_len,
+                )
+            }
         }
     }
 
@@ -262,6 +292,15 @@ impl GdnInputProjection {
                 .map(Some)
             }
             Self::SplitQkvzGroupedBa { .. } => Ok(None),
+            Self::Packed { qkv_z, b_a } => {
+                let (mixed_qkv, mixed_z) =
+                    packed_pair(qkv_z.forward_quantized(activation)?, "QKV/Z")?;
+                let (mixed_b, mixed_a) = packed_pair(b_a.forward(x)?, "B/A")?;
+                GdnProjection::from_split(
+                    mixed_qkv, mixed_z, mixed_b, mixed_a, dims, batch_size, seq_len,
+                )
+                .map(Some)
+            }
         }
     }
 }

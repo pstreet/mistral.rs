@@ -7241,6 +7241,19 @@ impl MergedDenseProjection {
         }
     }
 
+    /// A weight the checkpoint already stores packed, rows of `output_dims` one after the other,
+    /// with no per-projection layers to fall back to.
+    pub(crate) fn whole(
+        proj: Arc<dyn mistralrs_quant::QuantMethod>,
+        output_dims: Vec<usize>,
+    ) -> Self {
+        Self {
+            proj,
+            originals: Vec::new(),
+            output_dims,
+        }
+    }
+
     pub(crate) fn forward(&self, xs: &Tensor) -> Result<Vec<Tensor>> {
         let Some(ys) = self.forward_packed(xs)? else {
             return self.originals.iter().map(|proj| proj.forward(xs)).collect();

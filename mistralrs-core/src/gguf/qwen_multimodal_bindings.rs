@@ -663,6 +663,10 @@ fn bind_gdn_merged_projections(
             .checked_mul(2)
             .and_then(|qk| qk.checked_add(value_dim))
             .context("GDN projection dimension overflow")?;
+        bindings.insert(
+            format!("{native}.in_proj_qkv_z.weight"),
+            GgufTensorBinding::tensor(&qkv_gate),
+        );
         bind_slices(
             bindings,
             &qkv_gate,
@@ -677,6 +681,10 @@ fn bind_gdn_merged_projections(
     let beta_alpha = format!("{source}.ssm_beta_alpha.weight");
     if inventory.contains(&beta_alpha) {
         let heads = metadata.value_heads;
+        bindings.insert(
+            format!("{native}.in_proj_b_a.weight"),
+            GgufTensorBinding::tensor(&beta_alpha),
+        );
         bind_slices(
             bindings,
             &beta_alpha,
