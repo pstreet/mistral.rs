@@ -83,6 +83,17 @@ mod ffi {
             dtype: i32,
             stream: i64,
         );
+        qwen4_hc_lowrank(
+            both: *const c_void,
+            act: *mut c_void,
+            inject: *mut c_void,
+            tokens: i32,
+            lowrank: i32,
+            hc: i32,
+            mul: f32,
+            dtype: i32,
+            stream: i64,
+        );
         qwen4_hc_combine(
             res: *const c_void,
             block_out: *const c_void,
@@ -511,6 +522,36 @@ pub(crate) fn hc_mix(xn: &Tensor, gate: &Tensor, hc: usize) -> Result<Tensor> {
         );
     }
     Ok(out)
+}
+
+/// `silu(lo / hc)` and the injection logits of a merged down/inject projection
+/// `both: [.., lowrank + hc]`.
+pub(crate) fn hc_lowrank(both: &Tensor, lowrank: usize, hc: usize) -> Result<(Tensor, Tensor)> {
+    let both = both.contiguous()?;
+    let width = both.dim(candle_core::D::Minus1)?;
+    if width != lowrank + hc {
+        candle_core::bail!("hc_lowrank: width {width} is not {lowrank} + {hc}");
+    }
+    let tokens = both.elem_count() / width;
+    let mut shape = both.dims().to_vec();
+    *shape.last_mut().expect("rank >= 1") = lowrank;
+    let act = empty(&shape, both.dtype(), both.device())?;
+    *shape.last_mut().expect("rank >= 1") = hc;
+    let inject = empty(&shape, both.dtype(), both.device())?;
+    unsafe {
+        ffi::qwen4_hc_lowrank(
+            dev_ptr(&both)? as *const _,
+            dev_ptr(&act)? as *mut _,
+            dev_ptr(&inject)? as *mut _,
+            tokens as i32,
+            lowrank as i32,
+            hc as i32,
+            (1.0 / hc as f64) as f32,
+            dtype_code(both.dtype())?,
+            stream(both.device())?,
+        );
+    }
+    Ok((act, inject))
 }
 
 /// `res + block_out * 2 * sigmoid(inject / hc)` per stream, plus the next mixer's grouped norm.

@@ -9,12 +9,23 @@ use super::config::TextConfig;
 pub(super) struct GatedResidual {
     // (1 + w) in f32, [hc * hidden]
     pub(super) norm_weight: Tensor,
-    pub(super) down: Arc<dyn QuantMethod>,
-    pub(super) up: Arc<dyn QuantMethod>,
-    pub(super) inject: Option<Arc<dyn QuantMethod>>,
+    down: DownProjection,
+    up: Arc<dyn QuantMethod>,
     hc: usize,
+    lowrank: usize,
     hidden: usize,
     eps: f64,
+}
+
+/// The projections of a mixer's normed input: the low-rank down projection and, for the mixers of
+/// a block, the injection logits.
+enum DownProjection {
+    Split {
+        down: Arc<dyn QuantMethod>,
+        inject: Option<Arc<dyn QuantMethod>>,
+    },
+    // [hc * hidden -> lowrank + hc] as the GGUF stores them: the down rows, then the inject rows.
+    Merged(Arc<dyn QuantMethod>),
 }
 
 impl GatedResidual {
@@ -25,13 +36,36 @@ impl GatedResidual {
             .get(hc_hidden, "weight")?
             .to_dtype(DType::F32)?
             + 1.0)?;
-        let down = ReplicatedLayer::new(
-            hc_hidden,
-            cfg.hc_lowrank,
-            &cfg.quantization_config,
-            false,
-            vb.pp("input_mix_weight_down"),
-        )?;
+        let down = if with_inject && vb.contains_tensor("input_mix_weight_down_inject.weight") {
+            DownProjection::Merged(ReplicatedLayer::new(
+                hc_hidden,
+                cfg.hc_lowrank + cfg.hc_count,
+                &cfg.quantization_config,
+                false,
+                vb.pp("input_mix_weight_down_inject"),
+            )?)
+        } else {
+            DownProjection::Split {
+                down: ReplicatedLayer::new(
+                    hc_hidden,
+                    cfg.hc_lowrank,
+                    &cfg.quantization_config,
+                    false,
+                    vb.pp("input_mix_weight_down"),
+                )?,
+                inject: with_inject
+                    .then(|| {
+                        ReplicatedLayer::new(
+                            hc_hidden,
+                            cfg.hc_count,
+                            &cfg.quantization_config,
+                            false,
+                            vb.pp("block_inject_weight"),
+                        )
+                    })
+                    .transpose()?,
+            }
+        };
         let up = ReplicatedLayer::new(
             cfg.hc_lowrank,
             hc_hidden,
@@ -39,23 +73,12 @@ impl GatedResidual {
             false,
             vb.pp("input_mix_weight_up"),
         )?;
-        let inject = with_inject
-            .then(|| {
-                ReplicatedLayer::new(
-                    hc_hidden,
-                    cfg.hc_count,
-                    &cfg.quantization_config,
-                    false,
-                    vb.pp("block_inject_weight"),
-                )
-            })
-            .transpose()?;
         Ok(Self {
             norm_weight,
             down,
             up,
-            inject,
             hc: cfg.hc_count,
+            lowrank: cfg.hc_lowrank,
             hidden: cfg.hidden_size,
             eps: cfg.rms_norm_eps,
         })
@@ -71,9 +94,37 @@ impl GatedResidual {
 
     /// The block input: mean over streams of `xn * sigmoid(up(silu(down(xn) / hc)))`.
     pub(super) fn mix(&self, xn: &Tensor) -> Result<Tensor> {
-        let lo = self.down.forward(xn)?;
-        let lo = candle_nn::ops::silu(&(lo / self.hc as f64)?)?;
-        let gate = self.up.forward(&lo)?;
+        let lo = match &self.down {
+            DownProjection::Split { down, .. } => down.forward(xn)?,
+            DownProjection::Merged(merged) => {
+                merged.forward(xn)?.narrow(D::Minus1, 0, self.lowrank)?
+            }
+        };
+        self.mix_lowrank(xn, &candle_nn::ops::silu(&(lo / self.hc as f64)?)?)
+    }
+
+    /// `mix` and `inject` of `xn`, from one matmul when the down and inject weights are merged.
+    pub(super) fn mix_inject(&self, xn: &Tensor) -> Result<(Tensor, Tensor)> {
+        let DownProjection::Merged(merged) = &self.down else {
+            return Ok((self.mix(xn)?, self.inject(xn)?));
+        };
+        let both = merged.forward(xn)?;
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        if crate::cuda::qwen4_exp::runs_on(xn.device()) {
+            let (act, inject) = crate::cuda::qwen4_exp::hc_lowrank(&both, self.lowrank, self.hc)?;
+            return Ok((self.mix_lowrank(xn, &act)?, inject));
+        }
+        let lo = both.narrow(D::Minus1, 0, self.lowrank)?;
+        let act = candle_nn::ops::silu(&(lo / self.hc as f64)?)?;
+        let inject = both
+            .narrow(D::Minus1, self.lowrank, self.hc)?
+            .contiguous()?;
+        Ok((self.mix_lowrank(xn, &act)?, inject))
+    }
+
+    /// The block input of `xn` from its low-rank activation `act`.
+    fn mix_lowrank(&self, xn: &Tensor, act: &Tensor) -> Result<Tensor> {
+        let gate = self.up.forward(act)?;
         #[cfg(any(feature = "cuda", feature = "rocm"))]
         if crate::cuda::qwen4_exp::runs_on(xn.device()) {
             return crate::cuda::qwen4_exp::hc_mix(xn, &gate, self.hc);
@@ -91,10 +142,16 @@ impl GatedResidual {
 
     /// Raw per-stream injection logits `[.., hc]`.
     pub(super) fn inject(&self, xn: &Tensor) -> Result<Tensor> {
-        self.inject
-            .as_ref()
-            .expect("final hyper-connection mixer has no injection")
-            .forward(xn)
+        match &self.down {
+            DownProjection::Split { inject, .. } => inject
+                .as_ref()
+                .expect("final hyper-connection mixer has no injection")
+                .forward(xn),
+            DownProjection::Merged(merged) => merged
+                .forward(xn)?
+                .narrow(D::Minus1, self.lowrank, self.hc)?
+                .contiguous(),
+        }
     }
 
     /// `res + out * 2 * sigmoid(inject / hc)` per stream, plus the grouped norm `next` needs.
@@ -210,6 +267,21 @@ mod tests {
         assert!(max_diff(&combined, &reference)? < 0.05);
         let next_reference = grouped_rms_norm(&combined, &weight, hc, eps)?;
         assert!(max_diff(&next.unwrap(), &next_reference)? < 0.05);
+        Ok(())
+    }
+
+    #[test]
+    fn fused_lowrank_matches_candle_ops_exactly() -> Result<()> {
+        let device = crate::cuda::qwen4_exp::test_device()?;
+        let (tokens, lowrank, hc) = (3, 256, 4);
+        let both =
+            (Tensor::randn(0f32, 3.0, (tokens, lowrank + hc), &device)?).to_dtype(DType::BF16)?;
+        let (act, inject) = crate::cuda::qwen4_exp::hc_lowrank(&both, lowrank, hc)?;
+        let lo = both.narrow(1, 0, lowrank)?;
+        let act_ref = candle_nn::ops::silu(&(lo / hc as f64)?)?;
+        assert_eq!(max_diff(&act, &act_ref)?, 0.0);
+        assert_eq!(max_diff(&inject, &both.narrow(1, lowrank, hc)?)?, 0.0);
+
         Ok(())
     }
 }

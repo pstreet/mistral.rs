@@ -36,6 +36,12 @@ __device__ __forceinline__ float q4_sigmoid(float x) {
 
 __device__ __forceinline__ float q4_silu(float x) { return x * q4_sigmoid(x); }
 
+// candle's expg: the fused kernel below keeps the dtype arithmetic of the candle kernels it
+// replaces, so its output matches bit for bit.
+__device__ __forceinline__ float q4_expg(float a) { return expf(a); }
+__device__ __forceinline__ __half q4_expg(__half a) { return hexp(a); }
+__device__ __forceinline__ __nv_bfloat16 q4_expg(__nv_bfloat16 a) { return hexp(a); }
+
 __device__ __forceinline__ float q4_warp_sum(float v) {
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) {
@@ -178,6 +184,30 @@ q4_hc_combine_kernel(const T *__restrict__ res, const T *__restrict__ block_out,
   T *xr = xn_out + row * hidden;
   for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
     xr[i] = q4_t<T>(q4_f(orow[i]) * inv * wr[i]);
+  }
+}
+
+// The low-rank activation silu(lo / hc) and the injection logits of a merged down/inject
+// projection `both: [tokens, lowrank + hc]`, as candle's affine and silu kernels compute them.
+template <typename T>
+__global__ void q4_hc_lowrank_kernel(const T *__restrict__ both, T *__restrict__ act,
+                                     T *__restrict__ inject, size_t total, int lowrank,
+                                     int hc, float mul) {
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const int width = lowrank + hc;
+  const size_t t = idx / width;
+  const int i = idx - t * width;
+  const T x = both[idx];
+  if (i < lowrank) {
+    const T zero = 0.0;
+    const T one = 1.0;
+    const T scaled = x * q4_t<T>(mul) + zero;
+    act[t * lowrank + i] = scaled / (one + q4_expg(-scaled));
+  } else {
+    inject[t * hc + (i - lowrank)] = x;
   }
 }
 
@@ -1042,6 +1072,21 @@ extern "C" void qwen4_hc_mix(const void *xn, const void *gate, void *out,
   Q4_DISPATCH(dtype, q4_hc_mix_kernel<scalar_t><<<blocks, threads, 0, s>>>(
                          (const scalar_t *)xn, (const scalar_t *)gate,
                          (scalar_t *)out, total, hc, hidden));
+}
+
+extern "C" void qwen4_hc_lowrank(const void *both, void *act, void *inject,
+                                 int tokens, int lowrank, int hc, float mul,
+                                 int dtype, int64_t stream) {
+  const size_t total = (size_t)tokens * (lowrank + hc);
+  if (total == 0) {
+    return;
+  }
+  const cudaStream_t s = (cudaStream_t)stream;
+  const int threads = 256;
+  const unsigned int blocks = (total + threads - 1) / threads;
+  Q4_DISPATCH(dtype, q4_hc_lowrank_kernel<scalar_t><<<blocks, threads, 0, s>>>(
+                         (const scalar_t *)both, (scalar_t *)act,
+                         (scalar_t *)inject, total, lowrank, hc, mul));
 }
 
 extern "C" void qwen4_hc_combine(const void *res, const void *block_out,

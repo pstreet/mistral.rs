@@ -285,6 +285,10 @@ fn bind_merged_projections(
     ] {
         let merged = format!("{source}.{role}");
         if inventory.contains(&merged) {
+            bindings.insert(
+                format!("{native}.{module}.input_mix_weight_down_inject.weight"),
+                GgufTensorBinding::tensor(merged.clone()),
+            );
             bind_slices(
                 bindings,
                 &merged,
