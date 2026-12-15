@@ -677,13 +677,48 @@ impl HotExpertCache {
         weights: &Tensor,
         act: Activation,
     ) -> Result<Option<(Tensor, Tensor)>> {
+        let Some(mask) = self.hot_mask(ids)? else {
+            return Ok(None);
+        };
+        let ys = self.hot_rows(xs_flat, ids, weights, &mask, act)?;
+        Ok(Some((ys, mask)))
+    }
+
+    /// The `[tokens, topk]` F32 mask of the routed pairs whose expert sits in a filled slot, read
+    /// on the device from the remap table. None for BF16 slots.
+    pub(super) fn hot_mask(&self, ids: &Tensor) -> Result<Option<Tensor>> {
+        #[cfg(feature = "rocm")]
+        if let SlotStore::Quantized(quantized) = &self.shared.store {
+            let flat = ids.flatten_all()?.to_dtype(DType::U32)?;
+            return Ok(Some(
+                quantized
+                    .remap
+                    .hot
+                    .index_select(&flat, 0)?
+                    .reshape(ids.shape())?,
+            ));
+        }
+        let _ = ids;
+        Ok(None)
+    }
+
+    /// The weighted sum over the hot experts of every row of `xs_flat` for the pairs `mask` marks.
+    /// Its remap reads and slot reads must land in the graph that read `mask`: fills and evictions
+    /// only reach the device stream between two graphs.
+    pub(super) fn hot_rows(
+        &self,
+        xs_flat: &Tensor,
+        ids: &Tensor,
+        weights: &Tensor,
+        mask: &Tensor,
+        act: Activation,
+    ) -> Result<Tensor> {
         #[cfg(feature = "rocm")]
         if let SlotStore::Quantized(quantized) = &self.shared.store {
             let (tokens, topk) = ids.dims2()?;
             let flat = ids.flatten_all()?.to_dtype(DType::U32)?;
             let slot_ids = quantized.remap.slot.index_select(&flat, 0)?;
-            let mask = quantized.remap.hot.index_select(&flat, 0)?;
-            let weights = (weights.flatten_all()?.to_dtype(DType::F32)? * &mask)?;
+            let weights = (weights.flatten_all()?.to_dtype(DType::F32)? * mask.flatten_all()?)?;
             let ys = quantized.set.routed(
                 xs_flat,
                 &slot_ids.reshape((tokens, topk))?,
@@ -692,10 +727,10 @@ impl HotExpertCache {
             )?;
             #[cfg(test)]
             HOT_FORWARDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Ok(Some((ys, mask.reshape((tokens, topk))?)));
+            return Ok(ys);
         }
-        let _ = (xs_flat, ids, weights, act);
-        Ok(None)
+        let _ = (xs_flat, ids, weights, mask, act);
+        candle_core::bail!("device hot rows need quantized slots")
     }
 
     /// Hands a step's routing to the cache worker, which counts the uses, refreshes the recency

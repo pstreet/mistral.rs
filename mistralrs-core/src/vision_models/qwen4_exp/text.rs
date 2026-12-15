@@ -183,23 +183,28 @@ impl SparseMoeBlock {
             None,
             None,
         )?;
-        let y = self
-            .experts
-            .forward(xs, topk.values, &topk.indices)?
-            .reshape((b_size, seq_len, hidden_dim))?;
-        if let Some(timer) = moe_gpu {
-            timer.stop()?;
-        }
-        let shared = Timer::gpu(Phase::SharedExpert, xs.device())?;
-        let shared_gate =
-            candle_nn::ops::sigmoid(&decode_linear(&self.shared_expert_gate, &xs_flat)?)?
-                .reshape((b_size, seq_len, 1))?;
-        let shared_out = self
-            .shared_expert
-            .forward(xs)?
-            .broadcast_mul(&shared_gate)?;
-        shared.stop()?;
-        y + shared_out
+        // The shared expert runs with the hot experts while a decode graph's host hop computes.
+        let mut moe_gpu = moe_gpu;
+        let (y, shared_out) =
+            self.experts
+                .forward_overlapped(xs, topk.values, &topk.indices, || {
+                    if let Some(timer) = moe_gpu.take() {
+                        timer.stop()?;
+                    }
+                    let shared = Timer::gpu(Phase::SharedExpert, xs.device())?;
+                    let shared_gate = candle_nn::ops::sigmoid(&decode_linear(
+                        &self.shared_expert_gate,
+                        &xs_flat,
+                    )?)?
+                    .reshape((b_size, seq_len, 1))?;
+                    let shared_out = self
+                        .shared_expert
+                        .forward(xs)?
+                        .broadcast_mul(&shared_gate)?;
+                    shared.stop()?;
+                    Ok(shared_out)
+                })?;
+        y.reshape((b_size, seq_len, hidden_dim))? + shared_out
     }
 }
 

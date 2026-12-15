@@ -352,6 +352,50 @@ impl MoEExperts {
     /// # Returns
     /// Output tensor of shape [batch, seq_len, hidden_dim]
     pub fn forward(&self, xs: &Tensor, topk_weights: Tensor, topk_ids: &Tensor) -> Result<Tensor> {
+        self.forward_overlapped(xs, topk_weights, topk_ids, || Ok(()))
+            .map(|(ys, ())| ys)
+    }
+
+    /// `forward`, and `overlap`: device work that does not read the experts' output. A decode
+    /// graph runs it with the hot experts while the host computes the CPU experts.
+    pub fn forward_overlapped<T>(
+        &self,
+        xs: &Tensor,
+        topk_weights: Tensor,
+        topk_ids: &Tensor,
+        overlap: impl FnOnce() -> Result<T>,
+    ) -> Result<(Tensor, T)> {
+        #[cfg(feature = "rocm")]
+        if let Some(lane) = self.split_lane(xs) {
+            let lane = Arc::new(lane);
+            if !crate::pipeline::graph_segments::capture_open() {
+                lane.staging.reserve_capture(xs.device())?;
+            } else if let Some(prefetched) =
+                SplitLane::prefetch(&lane, xs, &topk_weights, topk_ids)?
+            {
+                let hot = lane.hot_rows(xs, &topk_weights, topk_ids, &prefetched.served)?;
+                let extra = overlap()?;
+                let inputs: Vec<&Tensor> = prefetched.inputs.iter().collect();
+                let cold = crate::pipeline::graph_segments::split_capture(
+                    Arc::new(prefetched.hop),
+                    &inputs,
+                    xs.shape(),
+                    xs.dtype(),
+                )?
+                .ok_or_else(|| candle_core::Error::msg("prefetched MoE hop lost its capture"))?;
+                return Ok(((hot.reshape(xs.shape())? + cold)?, extra));
+            }
+        }
+        let ys = self.forward_experts(xs, topk_weights, topk_ids)?;
+        Ok((ys, overlap()?))
+    }
+
+    fn forward_experts(
+        &self,
+        xs: &Tensor,
+        topk_weights: Tensor,
+        topk_ids: &Tensor,
+    ) -> Result<Tensor> {
         if let Some(lane) = self.split_lane(xs) {
             let lane = Arc::new(lane);
             // The hot experts run on the device ahead of the hop, so a decode graph captures them
@@ -570,6 +614,58 @@ struct SplitLane {
     config: MoEForwardConfig,
 }
 
+/// A hop whose inputs the decode graph copies down itself, ahead of the hot experts.
+#[cfg(feature = "rocm")]
+struct PrefetchedHop {
+    lane: Arc<SplitLane>,
+    down: crate::utils::pinned_staging::CapturedDownload,
+    topk: usize,
+    shape: MoEForwardShape,
+}
+
+/// What a prefetching capture keeps: the hot mask the rest of the graph reads, the tensors the
+/// copies down read, and the hop to split the capture at.
+#[cfg(feature = "rocm")]
+struct Prefetched {
+    served: Tensor,
+    inputs: Vec<Tensor>,
+    hop: PrefetchedHop,
+}
+
+#[cfg(feature = "rocm")]
+impl crate::pipeline::graph_segments::HostBoundary for PrefetchedHop {
+    fn run(&self, inputs: &[Tensor]) -> Result<Tensor> {
+        let xs = &inputs[0];
+        let output = Tensor::zeros(xs.shape(), xs.dtype(), xs.device())?;
+        self.run_into(inputs, &output)?;
+        Ok(output)
+    }
+
+    fn run_into(&self, _inputs: &[Tensor], output: &Tensor) -> Result<()> {
+        let cache = self
+            .lane
+            .hot
+            .as_ref()
+            .ok_or_else(|| candle_core::Error::msg("prefetched hop without a hot cache"))?;
+        let d2h = Timer::host(Phase::HopD2h);
+        let down = self.lane.staging.captured(&self.down)?;
+        let host = HostHop {
+            ids: down[0].to_vec1()?,
+            weights: down[1].to_vec1()?,
+            xs: down[2].clone(),
+            topk: self.topk,
+        };
+        let served: Vec<f32> = down[3].to_vec1()?;
+        d2h.stop()?;
+        self.lane
+            .cold_from(cache, &host, &served, self.shape, output)
+    }
+
+    fn phase(&self) -> crate::phase_profile::Phase {
+        crate::phase_profile::Phase::Hop
+    }
+}
+
 /// The routing and the hidden states of a hop, read on the host.
 struct HostHop {
     xs: Tensor,
@@ -620,6 +716,67 @@ impl SplitLane {
         }
         let _ = (xs, topk_weights, topk_ids);
         Ok(None)
+    }
+
+    /// The hot experts' rows for the pairs `mask` marks, on the device.
+    #[cfg(feature = "rocm")]
+    fn hot_rows(
+        &self,
+        xs: &Tensor,
+        topk_weights: &Tensor,
+        topk_ids: &Tensor,
+        mask: &Tensor,
+    ) -> Result<Tensor> {
+        let cache = self
+            .hot
+            .as_ref()
+            .ok_or_else(|| candle_core::Error::msg("hot rows without a hot cache"))?;
+        let (batch_size, seq_len, hidden_dim) = xs.dims3()?;
+        let xs_flat = xs.reshape((batch_size * seq_len, hidden_dim))?;
+        cache.hot_rows(&xs_flat, topk_ids, topk_weights, mask, self.config.act)
+    }
+
+    /// In a segmented decode capture with quantized hot slots: records the copies of the hop's
+    /// inputs down to the host ahead of the hot experts, so the host of a replay waits for those
+    /// alone and the graph runs the hot experts meanwhile. None leaves the hop as it was.
+    #[cfg(feature = "rocm")]
+    fn prefetch(
+        lane: &Arc<Self>,
+        xs: &Tensor,
+        topk_weights: &Tensor,
+        topk_ids: &Tensor,
+    ) -> Result<Option<Prefetched>> {
+        let Some(cache) = &lane.hot else {
+            return Ok(None);
+        };
+        let (batch_size, seq_len, hidden_dim) = xs.dims3()?;
+        let shape = MoEForwardShape::new(batch_size, seq_len, hidden_dim);
+        if shape.phase.is_prefill() {
+            return Ok(None);
+        }
+        let Some(served) = cache.hot_mask(topk_ids)? else {
+            return Ok(None);
+        };
+        let xs_flat = xs.reshape(shape.flat())?.contiguous()?;
+        let ids = topk_ids.flatten_all()?.to_dtype(DType::U32)?;
+        let weights = topk_weights.flatten_all()?.to_dtype(DType::F32)?;
+        let served_flat = served.flatten_all()?;
+        let Some(down) =
+            lane.staging
+                .capture_download(&[&ids, &weights, &xs_flat, &served_flat])?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Prefetched {
+            served,
+            inputs: vec![xs.clone(), ids, weights, xs_flat, served_flat],
+            hop: PrefetchedHop {
+                lane: lane.clone(),
+                down,
+                topk: topk_ids.dim(1)?,
+                shape,
+            },
+        }))
     }
 
     /// The block's output for the pairs `served` (the device-side hot mask) leaves to the CPU, or
@@ -747,14 +904,28 @@ impl SplitLane {
         let shape = MoEForwardShape::new(batch_size, seq_len, hidden_dim);
         let xs_flat = xs.reshape(shape.flat())?.contiguous()?;
         let (host, served) = self.download(&xs_flat, topk_weights, topk_ids, Some(served))?;
+        self.cold_from(cache, &host, &served.unwrap_or_default(), shape, output)
+    }
+
+    /// The CPU experts' rows of the pairs the hot mask `served` leaves over, copied up into
+    /// `output`.
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    fn cold_from(
+        &self,
+        cache: &hot_cache::HotExpertCache,
+        host: &HostHop,
+        served: &[f32],
+        shape: MoEForwardShape,
+        output: &Tensor,
+    ) -> Result<()> {
         let hot_launch = Timer::host(Phase::HopHot);
-        let pairs = Self::served_cold(cache, &host, &served.unwrap_or_default());
+        let pairs = Self::served_cold(cache, host, served);
         hot_launch.stop()?;
         let cpu = Timer::host(Phase::HopCpu);
         let rows = if pairs.is_empty() {
             Tensor::zeros(output.shape(), output.dtype(), &Device::Cpu)?
         } else {
-            self.cold_rows(&host, Some(&pairs), shape)?
+            self.cold_rows(host, Some(&pairs), shape)?
                 .to_dtype(output.dtype())?
         };
         cpu.stop()?;

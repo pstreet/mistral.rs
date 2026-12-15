@@ -137,6 +137,14 @@ impl Drop for SegmentCapture {
     }
 }
 
+/// Whether a segmented capture is open on this thread.
+pub(crate) fn capture_open() -> bool {
+    #[cfg(all(feature = "rocm", not(feature = "cuda")))]
+    return RECORDER.with(|recorder| recorder.borrow().is_some());
+    #[cfg(not(all(feature = "rocm", not(feature = "cuda"))))]
+    false
+}
+
 /// Splits the open capture at a host hop: ends the graph recorded so far, keeps `boundary` to run
 /// after it on `inputs`, and resumes capturing in the same arena. Returns the `shape` x `dtype`
 /// buffer the rest of the forward reads in place of the hop's result, or None when no segmented

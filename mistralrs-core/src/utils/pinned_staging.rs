@@ -15,6 +15,9 @@ use candle_core::{DType, Storage, WithDType};
 const ALIGN: usize = 256;
 #[cfg(feature = "rocm")]
 const MIN_BYTES: usize = 1 << 16;
+// Room for the hop inputs a decode graph copies down itself: a few tokens of hidden states.
+#[cfg(feature = "rocm")]
+const CAPTURE_BYTES: usize = 1 << 16;
 
 #[cfg(feature = "rocm")]
 struct Buffer {
@@ -33,6 +36,16 @@ unsafe impl Send for Buffer {}
 pub(crate) struct PinnedStaging {
     #[cfg(feature = "rocm")]
     buffer: std::sync::Mutex<Option<Buffer>>,
+    // Destination of the copies down recorded in decode graphs, allocated outside any capture.
+    #[cfg(feature = "rocm")]
+    capture: std::sync::Mutex<Option<Buffer>>,
+}
+
+/// Copies down that a decode graph records, ahead of an event the host waits on in a replay.
+#[cfg(feature = "rocm")]
+pub(crate) struct CapturedDownload {
+    event: candle_core::hip_backend::cudarc::driver::CudaEvent,
+    parts: Vec<(usize, DType, Vec<usize>)>,
 }
 
 #[cfg(feature = "rocm")]
@@ -117,40 +130,133 @@ impl PinnedStaging {
                 device.synchronize()?;
             }
             *guard = None;
-            let stream = stream_of(device)?;
-            let mut slice = unsafe {
-                stream
-                    .context()
-                    .alloc_pinned_cached::<u8>(bytes.max(MIN_BYTES))
-            }
-            .map_err(candle_core::Error::wrap)?;
-            let ptr = slice.as_mut_ptr().map_err(candle_core::Error::wrap)?;
-            *guard = Some(Buffer {
-                slice,
-                ptr,
-                uploading: 0,
-            });
+            *guard = Some(Self::alloc(bytes.max(MIN_BYTES), device)?);
         }
         Ok(guard.as_mut().expect("reserved above"))
     }
 
-    fn download_hip(&self, tensors: &[&Tensor]) -> Result<Vec<Tensor>> {
-        let device = tensors[0].device().clone();
-        let stream = stream_of(&device)?;
+    fn alloc(bytes: usize, device: &Device) -> Result<Buffer> {
+        let stream = stream_of(device)?;
+        let mut slice = unsafe { stream.context().alloc_pinned_cached::<u8>(bytes) }
+            .map_err(candle_core::Error::wrap)?;
+        let ptr = slice.as_mut_ptr().map_err(candle_core::Error::wrap)?;
+        Ok(Buffer {
+            slice,
+            ptr,
+            uploading: 0,
+        })
+    }
+
+    /// Offsets of `tensors` packed in a buffer, and their total size.
+    fn pack(tensors: &[&Tensor]) -> Result<(Vec<usize>, usize)> {
+        let device = tensors[0].device();
         let mut offsets = Vec::with_capacity(tensors.len());
         let mut total = 0;
         for t in tensors {
-            if !t.is_contiguous() || !t.device().same_device(&device) {
+            if !t.is_contiguous() || !t.device().same_device(device) {
                 candle_core::bail!("pinned download takes contiguous tensors of one device");
             }
             offsets.push(total);
             total += (t.elem_count() * t.dtype().size_in_bytes()).next_multiple_of(ALIGN);
         }
+        Ok((offsets, total))
+    }
+
+    /// Allocates the page-locked room decode graphs copy hop inputs into; a capture cannot.
+    pub(crate) fn reserve_capture(&self, device: &Device) -> Result<()> {
+        let mut guard = self.capture.lock().expect("pinned staging poisoned");
+        if guard.is_none() && !crate::utils::gather_guard::is_capturing(device) {
+            *guard = Some(Self::alloc(CAPTURE_BYTES, device)?);
+        }
+        Ok(())
+    }
+
+    /// Records in the graph being captured the copies of `tensors` down to page-locked memory and
+    /// an event behind them. None when no room was reserved or the tensors do not fit in it.
+    pub(crate) fn capture_download(&self, tensors: &[&Tensor]) -> Result<Option<CapturedDownload>> {
+        let (offsets, total) = Self::pack(tensors)?;
+        let guard = self.capture.lock().expect("pinned staging poisoned");
+        let Some(buffer) = guard.as_ref().filter(|b| b.slice.len() >= total) else {
+            return Ok(None);
+        };
+        let stream = stream_of(tensors[0].device())?;
+        Self::enqueue_down(buffer.ptr, tensors, &offsets, &stream)?;
+        let event = stream
+            .context()
+            .new_event(Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING))
+            .map_err(candle_core::Error::wrap)?;
+        stream
+            .capture_event_record(&event)
+            .map_err(candle_core::Error::wrap)?;
+        Ok(Some(CapturedDownload {
+            event,
+            parts: tensors
+                .iter()
+                .zip(offsets)
+                .map(|(t, offset)| (offset, t.dtype(), t.dims().to_vec()))
+                .collect(),
+        }))
+    }
+
+    /// Waits in a replay for the copies `down` recorded and reads them as CPU tensors.
+    pub(crate) fn captured(&self, down: &CapturedDownload) -> Result<Vec<Tensor>> {
+        down.event.synchronize().map_err(candle_core::Error::wrap)?;
+        // The event follows, in stream order, every copy up staged before this replay's graph.
+        if let Some(buffer) = self
+            .buffer
+            .lock()
+            .expect("pinned staging poisoned")
+            .as_mut()
+        {
+            buffer.uploading = 0;
+        }
+        let guard = self.capture.lock().expect("pinned staging poisoned");
+        let buffer = guard
+            .as_ref()
+            .ok_or_else(|| candle_core::Error::msg("captured download lost its buffer"))?;
+        down.parts
+            .iter()
+            .map(|(offset, dtype, dims)| {
+                let bytes = dims.iter().product::<usize>() * dtype.size_in_bytes();
+                // SAFETY: the recorded copies into this range completed at the event above, and
+                // the buffer is never freed while the staging lives.
+                let data = unsafe { std::slice::from_raw_parts(buffer.ptr.add(*offset), bytes) };
+                Tensor::from_raw_buffer(data, *dtype, dims, &Device::Cpu)
+            })
+            .collect()
+    }
+
+    fn download_hip(&self, tensors: &[&Tensor]) -> Result<Vec<Tensor>> {
+        let device = tensors[0].device().clone();
+        let stream = stream_of(&device)?;
+        let (offsets, total) = Self::pack(tensors)?;
         let mut guard = self.buffer.lock().expect("pinned staging poisoned");
         let buffer = Self::reserve(&mut guard, total, &device)?;
-        // The copies below land after the pending uploads in stream order, so they may overwrite
-        // the bytes those uploads read.
-        for (t, &offset) in tensors.iter().zip(&offsets) {
+        // The copies land after the pending uploads in stream order, so they may overwrite the
+        // bytes those uploads read.
+        Self::enqueue_down(buffer.ptr, tensors, &offsets, &stream)?;
+        stream.synchronize().map_err(candle_core::Error::wrap)?;
+        buffer.uploading = 0;
+        tensors
+            .iter()
+            .zip(&offsets)
+            .map(|(t, &offset)| {
+                let bytes = t.elem_count() * t.dtype().size_in_bytes();
+                // SAFETY: the copies into this range completed at the synchronization above.
+                let data = unsafe { std::slice::from_raw_parts(buffer.ptr.add(offset), bytes) };
+                Tensor::from_raw_buffer(data, t.dtype(), t.dims(), &Device::Cpu)
+            })
+            .collect()
+    }
+
+    /// Enqueues the copies of `tensors` down to `dst` at `offsets`.
+    fn enqueue_down(
+        dst: *mut u8,
+        tensors: &[&Tensor],
+        offsets: &[usize],
+        stream: &CudaStream,
+    ) -> Result<()> {
+        for (t, &offset) in tensors.iter().zip(offsets) {
             let elem = t.dtype().size_in_bytes();
             let (storage, layout) = t.storage_and_layout();
             let Storage::Hip(src) = &*storage else {
@@ -165,11 +271,10 @@ impl PinnedStaging {
                 DType::BF16 => src.as_cuda_slice::<half::bf16>()?.device_ptr(&stream).0,
                 other => candle_core::bail!("pinned download does not take {other:?}"),
             };
-            // SAFETY: the destination range lies in the buffer, which the guard keeps alive until
-            // the synchronization below has completed the copy.
+            // SAFETY: the caller keeps the destination range alive until the copy is waited for.
             let code = unsafe {
                 sys::hipMemcpyAsync(
-                    buffer.ptr.add(offset).cast(),
+                    dst.add(offset).cast(),
                     (base + (layout.start_offset() * elem) as u64) as *const std::ffi::c_void,
                     t.elem_count() * elem,
                     sys::CU_MEMCPY_DEVICE_TO_HOST,
@@ -180,18 +285,7 @@ impl PinnedStaging {
                 candle_core::bail!("pinned download failed with HIP code {code}");
             }
         }
-        stream.synchronize().map_err(candle_core::Error::wrap)?;
-        buffer.uploading = 0;
-        tensors
-            .iter()
-            .zip(&offsets)
-            .map(|(t, &offset)| {
-                let bytes = t.elem_count() * t.dtype().size_in_bytes();
-                // SAFETY: the copies into this range completed at the synchronization above.
-                let data = unsafe { std::slice::from_raw_parts(buffer.ptr.add(offset), bytes) };
-                Tensor::from_raw_buffer(data, t.dtype(), t.dims(), &Device::Cpu)
-            })
-            .collect()
+        Ok(())
     }
 
     /// Copies `data` into the buffer past every upload still in flight; the copy up that reads it
