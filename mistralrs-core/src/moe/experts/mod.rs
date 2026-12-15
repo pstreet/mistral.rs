@@ -642,38 +642,12 @@ impl SplitLane {
             }
         }
         let xs_flat = xs.reshape(shape.flat())?.contiguous()?;
-        // The routing and the hidden states come down in one synchronized batch, before any hot
-        // expert is enqueued: the CPU then runs its experts while the GPU runs the hot ones.
-        let d2h = Timer::host(Phase::HopD2h);
-        let ids = topk_ids.flatten_all()?.to_dtype(DType::U32)?;
-        let weights = topk_weights.flatten_all()?.to_dtype(DType::F32)?;
-        let served = served.map(Tensor::flatten_all).transpose()?;
-        let mut parts = vec![&ids, &weights, &xs_flat];
-        parts.extend(served.as_ref());
-        let down = self.staging.download(&parts)?;
-        let host = HostHop {
-            ids: down[0].to_vec1()?,
-            weights: down[1].to_vec1()?,
-            xs: down[2].clone(),
-            topk: topk_ids.dim(1)?,
-        };
-        let served: Option<Vec<f32>> = down.get(3).map(Tensor::to_vec1).transpose()?;
-        d2h.stop()?;
+        let (host, served) = self.download(&xs_flat, topk_weights, topk_ids, served)?;
         let hot_launch = Timer::host(Phase::HopHot);
         // None leaves every pair to the CPU.
         #[cfg(any(feature = "cuda", feature = "rocm"))]
         let (hot, cold) = match (&self.hot, served) {
-            (Some(cache), Some(served)) => {
-                let cold: Vec<u32> = (0..served.len() as u32)
-                    .filter(|&pair| served[pair as usize] == 0.0)
-                    .collect();
-                crate::moe::cpu_moe::record_hot_cache_pairs(
-                    served.len() - cold.len(),
-                    served.len(),
-                );
-                cache.route(host.ids.clone());
-                (None, Some(cold))
-            }
+            (Some(cache), Some(served)) => (None, Some(Self::served_cold(cache, &host, &served))),
             (Some(cache), None) => {
                 let (rows, cold) = cache.launch_hot(hot_cache::HotStep {
                     xs_flat: &xs_flat,
@@ -718,6 +692,75 @@ impl SplitLane {
         h2d.stop()?;
         crate::phase_profile::drain(Phase::HopH2d, xs.device())?;
         ys.reshape(shape.output())
+    }
+
+    /// The routing and the hidden states, and the device-side hot mask when given, read on the
+    /// host in one synchronized batch.
+    fn download(
+        &self,
+        xs_flat: &Tensor,
+        topk_weights: &Tensor,
+        topk_ids: &Tensor,
+        served: Option<&Tensor>,
+    ) -> Result<(HostHop, Option<Vec<f32>>)> {
+        let d2h = Timer::host(Phase::HopD2h);
+        let ids = topk_ids.flatten_all()?.to_dtype(DType::U32)?;
+        let weights = topk_weights.flatten_all()?.to_dtype(DType::F32)?;
+        let served = served.map(Tensor::flatten_all).transpose()?;
+        let mut parts = vec![&ids, &weights, xs_flat];
+        parts.extend(served.as_ref());
+        let down = self.staging.download(&parts)?;
+        let host = HostHop {
+            ids: down[0].to_vec1()?,
+            weights: down[1].to_vec1()?,
+            xs: down[2].clone(),
+            topk: topk_ids.dim(1)?,
+        };
+        let served = down.get(3).map(Tensor::to_vec1).transpose()?;
+        d2h.stop()?;
+        Ok((host, served))
+    }
+
+    /// The pairs the device-side hot mask `served` leaves to the CPU; hands the step's routing to
+    /// the cache.
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    fn served_cold(cache: &hot_cache::HotExpertCache, host: &HostHop, served: &[f32]) -> Vec<u32> {
+        let cold: Vec<u32> = (0..served.len() as u32)
+            .filter(|&pair| served[pair as usize] == 0.0)
+            .collect();
+        crate::moe::cpu_moe::record_hot_cache_pairs(served.len() - cold.len(), served.len());
+        cache.route(host.ids.clone());
+        cold
+    }
+
+    /// The hop of a decode graph whose hot experts ran in the graph: the CPU experts' rows of the
+    /// pairs `served` leaves over go straight up into `output`, the next graph's input.
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    fn cold_into(
+        &self,
+        cache: &hot_cache::HotExpertCache,
+        inputs: [&Tensor; 4],
+        output: &Tensor,
+    ) -> Result<()> {
+        let [xs, topk_weights, topk_ids, served] = inputs;
+        let (batch_size, seq_len, hidden_dim) = xs.dims3()?;
+        let shape = MoEForwardShape::new(batch_size, seq_len, hidden_dim);
+        let xs_flat = xs.reshape(shape.flat())?.contiguous()?;
+        let (host, served) = self.download(&xs_flat, topk_weights, topk_ids, Some(served))?;
+        let hot_launch = Timer::host(Phase::HopHot);
+        let pairs = Self::served_cold(cache, &host, &served.unwrap_or_default());
+        hot_launch.stop()?;
+        let cpu = Timer::host(Phase::HopCpu);
+        let rows = if pairs.is_empty() {
+            Tensor::zeros(output.shape(), output.dtype(), &Device::Cpu)?
+        } else {
+            self.cold_rows(&host, Some(&pairs), shape)?
+                .to_dtype(output.dtype())?
+        };
+        cpu.stop()?;
+        let h2d = Timer::host(Phase::HopH2d);
+        self.staging.upload_into(&rows, output)?;
+        h2d.stop()
     }
 
     /// The CPU experts' output of `pairs` (every pair when None) summed per token, as
@@ -807,6 +850,15 @@ impl crate::pipeline::graph_segments::HostBoundary for SplitLane {
             _ => candle_core::bail!(
                 "a MoE host boundary takes xs, topk weights and ids, and the served mask"
             ),
+        }
+    }
+
+    fn run_into(&self, inputs: &[Tensor], output: &Tensor) -> Result<()> {
+        match (&self.hot, inputs) {
+            (Some(cache), [xs, topk_weights, topk_ids, served]) => {
+                self.cold_into(cache, [xs, topk_weights, topk_ids, served], output)
+            }
+            _ => crate::pipeline::graph_segments::write_output(&self.run(inputs)?, output),
         }
     }
 

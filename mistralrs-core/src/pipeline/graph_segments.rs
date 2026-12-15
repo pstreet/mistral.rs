@@ -20,8 +20,21 @@ use candle_core::role::backend::cudarc::driver::CudaSlice as ArenaSlice;
 /// tensors the earlier graph produced; the result feeds the next graph.
 pub(crate) trait HostBoundary: Send + Sync {
     fn run(&self, inputs: &[Tensor]) -> Result<Tensor>;
+    /// Runs the boundary and leaves its result in `output`, the buffer the next graph reads.
+    fn run_into(&self, inputs: &[Tensor], output: &Tensor) -> Result<()> {
+        write_output(&self.run(inputs)?, output)
+    }
     /// The profile phase a replay counts this boundary in.
     fn phase(&self) -> Phase;
+}
+
+/// Writes a boundary's result `ys` into `output` in place.
+pub(crate) fn write_output(ys: &Tensor, output: &Tensor) -> Result<()> {
+    let ys = ys
+        .to_dtype(output.dtype())?
+        .reshape(output.shape())?
+        .contiguous()?;
+    output.slice_set(&ys, 0, 0)
 }
 
 /// A captured graph and the host work that follows it.
@@ -41,12 +54,7 @@ impl GraphSegment {
         launch.stop()?;
         crate::phase_profile::drain(Phase::SegmentDrain, self.output.device())?;
         let hop = Timer::host(self.boundary.phase());
-        let ys = self.boundary.run(&self.inputs)?;
-        let ys = ys
-            .to_dtype(self.output.dtype())?
-            .reshape(self.output.shape())?
-            .contiguous()?;
-        self.output.slice_set(&ys, 0, 0)?;
+        self.boundary.run_into(&self.inputs, &self.output)?;
         hop.stop()
     }
 }

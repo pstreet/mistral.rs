@@ -77,6 +77,31 @@ impl PinnedStaging {
         }
         host.to_device(device)
     }
+
+    /// Copies the CPU tensor `host` into `dst`, a contiguous device tensor of the same dtype and
+    /// element count. On HIP one copy up from page-locked memory, behind the host.
+    pub(crate) fn upload_into(&self, host: &Tensor, dst: &Tensor) -> Result<()> {
+        if host.dtype() != dst.dtype() || host.elem_count() != dst.elem_count() {
+            candle_core::bail!(
+                "pinned upload_into needs a host tensor of the destination's dtype and size"
+            );
+        }
+        #[cfg(feature = "rocm")]
+        if dst.device().is_hip() {
+            let host = host.contiguous()?;
+            let (storage, layout) = host.storage_and_layout();
+            let Storage::Cpu(cpu) = &*storage else {
+                candle_core::bail!("pinned upload_into takes a CPU tensor");
+            };
+            let range = layout.start_offset()..layout.start_offset() + host.elem_count();
+            return match host.dtype() {
+                DType::BF16 => self.copy_into(&cpu.as_slice::<half::bf16>()?[range], dst),
+                DType::F32 => self.copy_into(&cpu.as_slice::<f32>()?[range], dst),
+                other => candle_core::bail!("pinned upload_into does not take {other:?}"),
+            };
+        }
+        dst.slice_set(&host.to_device(dst.device())?.reshape(dst.shape())?, 0, 0)
+    }
 }
 
 #[cfg(feature = "rocm")]
@@ -169,21 +194,21 @@ impl PinnedStaging {
             .collect()
     }
 
-    fn upload_slice<T: WithDType>(
-        &self,
+    /// Copies `data` into the buffer past every upload still in flight; the copy up that reads it
+    /// must be enqueued while `guard` is held.
+    fn stage<'a, T: WithDType>(
+        guard: &'a mut Option<Buffer>,
         data: &[T],
-        shape: candle_core::Shape,
         device: &Device,
-    ) -> Result<Tensor> {
+    ) -> Result<&'a [T]> {
         let bytes = std::mem::size_of_val(data);
-        let mut guard = self.buffer.lock().expect("pinned staging poisoned");
         if let Some(buffer) = guard.as_mut() {
             if buffer.uploading + bytes > buffer.slice.len() {
                 device.synchronize()?;
                 buffer.uploading = 0;
             }
         }
-        let buffer = Self::reserve(&mut guard, bytes, device)?;
+        let buffer = Self::reserve(guard, bytes, device)?;
         let offset = buffer.uploading;
         // SAFETY: [offset, offset + bytes) lies in the buffer, past every upload still in flight,
         // and T is plain data.
@@ -193,6 +218,52 @@ impl PinnedStaging {
             std::slice::from_raw_parts(dst.cast::<T>(), data.len())
         };
         buffer.uploading = (offset + bytes).next_multiple_of(ALIGN);
+        Ok(staged)
+    }
+
+    fn upload_slice<T: WithDType>(
+        &self,
+        data: &[T],
+        shape: candle_core::Shape,
+        device: &Device,
+    ) -> Result<Tensor> {
+        let mut guard = self.buffer.lock().expect("pinned staging poisoned");
+        let staged = Self::stage(&mut guard, data, device)?;
         Tensor::from_slice(staged, shape, device)
+    }
+
+    fn copy_into<T: WithDType>(&self, data: &[T], dst: &Tensor) -> Result<()> {
+        let device = dst.device();
+        let stream = stream_of(device)?;
+        let (storage, layout) = dst.storage_and_layout();
+        let Storage::Hip(dst_hip) = &*storage else {
+            candle_core::bail!("pinned upload_into writes a HIP tensor");
+        };
+        if !layout.is_contiguous() {
+            candle_core::bail!("pinned upload_into writes a contiguous tensor");
+        }
+        let base = match dst.dtype() {
+            DType::BF16 => dst_hip.as_cuda_slice::<half::bf16>()?.device_ptr(&stream).0,
+            DType::F32 => dst_hip.as_cuda_slice::<f32>()?.device_ptr(&stream).0,
+            other => candle_core::bail!("pinned upload_into does not write {other:?}"),
+        };
+        let mut guard = self.buffer.lock().expect("pinned staging poisoned");
+        let staged = Self::stage(&mut guard, data, device)?;
+        // SAFETY: the staged range stays reserved until the stream is next synchronized, and the
+        // destination range lies in `dst`'s allocation.
+        let code = unsafe {
+            sys::hipMemcpyAsync(
+                (base + (layout.start_offset() * std::mem::size_of::<T>()) as u64)
+                    as *mut std::ffi::c_void,
+                staged.as_ptr().cast(),
+                std::mem::size_of_val(data),
+                sys::CU_MEMCPY_HOST_TO_DEVICE,
+                stream.cu_stream(),
+            )
+        };
+        if code != 0 {
+            candle_core::bail!("pinned upload_into failed with HIP code {code}");
+        }
+        Ok(())
     }
 }
