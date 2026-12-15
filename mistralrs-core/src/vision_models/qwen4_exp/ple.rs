@@ -588,6 +588,15 @@ impl PleTable {
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn gather_device_rows(&self, rows: &Tensor, dtype: DType) -> Result<Tensor> {
         let (tokens, heads) = rows.dims2()?;
+        let emb = self.gather_device_ids(rows)?;
+        self.staging
+            .upload(&emb, rows.device())?
+            .reshape((tokens, heads * self.head_dim))?
+            .to_dtype(dtype)
+    }
+
+    /// The rows the device-side hash `rows` names, gathered on the host.
+    fn gather_device_ids(&self, rows: &Tensor) -> Result<Tensor> {
         let ids = self
             .staging
             .download(&[&rows.flatten_all()?.contiguous()?])?[0]
@@ -595,11 +604,7 @@ impl PleTable {
             .into_iter()
             .map(|row| row as u64)
             .collect::<Vec<_>>();
-        let emb = self.gather_host(&ids)?;
-        self.staging
-            .upload(&emb, rows.device())?
-            .reshape((tokens, heads * self.head_dim))?
-            .to_dtype(dtype)
+        self.gather_host(&ids)
     }
 
     /// Host gather of `rows` into a `[rows.len(), head_dim]` CPU tensor.
@@ -688,6 +693,15 @@ struct HostRowGather {
 impl crate::pipeline::graph_segments::HostBoundary for HostRowGather {
     fn run(&self, inputs: &[Tensor]) -> Result<Tensor> {
         self.table.gather_device_rows(&inputs[0], self.dtype)
+    }
+
+    /// The gathered rows go straight up into the next graph's input, cast on the host.
+    fn run_into(&self, inputs: &[Tensor], output: &Tensor) -> Result<()> {
+        let emb = self
+            .table
+            .gather_device_ids(&inputs[0])?
+            .to_dtype(output.dtype())?;
+        self.table.staging.upload_into(&emb, output)
     }
 
     fn phase(&self) -> crate::phase_profile::Phase {
