@@ -447,6 +447,38 @@ fn strftime_now(fmt: String) -> Result<String, minijinja::Error> {
     Ok(date_string)
 }
 
+/// Python methods on template values, plus the `dict.get(key, default)` that pycompat only takes
+/// from minijinja-contrib 2.21 on (Qwen4 tool calls render `function.get('name', '')`).
+fn unknown_method(
+    state: &minijinja::State,
+    value: &Value,
+    method: &str,
+    args: &[Value],
+) -> Result<Value, Error> {
+    if let ("get", [key, default]) = (method, args) {
+        if value.kind() == minijinja::value::ValueKind::Map {
+            let item = value.get_item(key)?;
+            return Ok(if item.is_undefined() {
+                default.clone()
+            } else {
+                item
+            });
+        }
+    }
+    minijinja_contrib::pycompat::unknown_method_callback(state, value, method, args)
+}
+
+/// Jinja's `default`: minijinja's own reads `default(none)` as no argument and gives `""`, which
+/// the Qwen4 template (`reasoning_effort | default(none)`) refuses as an effort.
+fn default(value: &Value, args: minijinja::value::Rest<Value>) -> Value {
+    let lax = args.get(1).is_some_and(Value::is_true);
+    if value.is_undefined() || (lax && !value.is_true()) {
+        args.first().cloned().unwrap_or_else(|| Value::from(""))
+    } else {
+        value.clone()
+    }
+}
+
 use crate::request::{resolve_reasoning_controls, ReasoningEffort};
 
 /// Check if a chat template uses Gemma 4 tool call tokens.
@@ -723,7 +755,7 @@ pub fn apply_chat_template_to(
     let mut env = Environment::new();
 
     // enable python methods such as .strip()
-    env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+    env.set_unknown_method_callback(unknown_method);
 
     // https://github.com/huggingface/transformers/blob/76a33a10923ccc1074917f6b6a1e719e626b7dc9/src/transformers/tokenization_utils_base.py#L1842
     env.set_lstrip_blocks(true);
@@ -819,6 +851,8 @@ pub fn apply_chat_template_to(
     env.add_template("chat_template", &template)?;
     env.add_function("raise_exception", raise_exception);
     env.add_filter("tojson", tojson);
+    env.add_filter("default", default);
+    env.add_filter("d", default);
     env.add_function("strftime_now", strftime_now);
     let tmpl = env.get_template("chat_template")?;
 
@@ -990,6 +1024,76 @@ mod tests {
         .unwrap_err();
 
         assert!(super::is_chat_template_request_error(&error));
+    }
+
+    #[test]
+    fn dict_get_takes_a_default() {
+        let template = ChatTemplateValue(Either::Left(
+            "{% set d = {'a': 1} %}{{ d.get('a', 2) }}:{{ d.get('b', 2) }}:{{ d.get('b') is none }}"
+                .to_string(),
+        ));
+        let rendered = apply_chat_template_to(
+            vec![user_text_message("hello")],
+            false,
+            None,
+            None,
+            &template,
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+
+        assert_eq!(rendered, "1:2:true");
+    }
+
+    #[test]
+    fn qwen4_template_renders_a_multi_turn_tool_call_history() {
+        let template = ChatTemplateValue(Either::Left(
+            include_str!("testdata/qwen4_chat_template.jinja").to_string(),
+        ));
+        let tool = Tool {
+            tp: ToolType::Function,
+            function: Function {
+                name: "get_weather".to_string(),
+                description: Some("Current weather for a city".to_string()),
+                parameters: Some(HashMap::from([(
+                    "type".to_string(),
+                    Value::String("object".to_string()),
+                )])),
+                strict: None,
+            },
+        };
+        let mut tool_result = tool_result_message("get_weather", r#"{"temp_c":21}"#);
+        tool_result.insert(
+            "tool_call_id".to_string(),
+            Either::Left("call-1".to_string()),
+        );
+        let messages = vec![
+            user_text_message("What's the weather in Boston?"),
+            assistant_message_with_tool_calls(),
+            tool_result,
+        ];
+
+        let rendered = apply_chat_template_to(
+            messages,
+            true,
+            None,
+            None,
+            &template,
+            None,
+            None,
+            None,
+            vec![tool],
+        )
+        .unwrap();
+
+        assert!(rendered.contains(
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nBoston\n</parameter>\n</function>\n</tool_call><|im_end|>\n"
+        ));
+        assert!(rendered.contains("<|im_start|>tool\n{\"temp_c\":21}\n<|im_end|>\n"));
+        assert!(rendered.ends_with("<|im_start|>assistant\n<think>"));
     }
 
     #[test]
@@ -1183,6 +1287,32 @@ mod tests {
         .unwrap();
 
         assert_eq!(rendered, "no-effort:no-strength:enabled");
+    }
+
+    #[test]
+    fn default_none_gives_none_as_in_jinja() {
+        // The prologue of the Qwen4 GGUF template, then the other forms of `default`.
+        let template = ChatTemplateValue(Either::Left(
+            "{%- set reasoning_effort = reasoning_effort | default(none) -%}{%- if reasoning_effort is not none and reasoning_effort not in ('high', 'off') -%}{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}{%- endif -%}{{ reasoning_effort is none }}:{{ missing | default }}:{{ missing | d('a') }}:{{ '' | default('b', true) }}:{{ '' | default('c') }}"
+                .to_string(),
+        ));
+        let render = |effort| {
+            apply_chat_template_to(
+                vec![user_text_message("hello")],
+                false,
+                Some(false),
+                effort,
+                &template,
+                None,
+                None,
+                None,
+                vec![],
+            )
+            .unwrap()
+        };
+
+        assert_eq!(render(None), "true::a:b:");
+        assert_eq!(render(Some(ReasoningEffort::Off)), "false::a:b:");
     }
 
     #[test]

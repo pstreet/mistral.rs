@@ -196,6 +196,58 @@ declare_kernel! {
         input_dim1: i32,
         stream: *mut c_void,
     );
+    launch_indexed_moe_forward_iq3_xxs_q8_1(
+        all_weights: *const c_void,
+        all_inputs: *const c_void,
+        indices: *const u32,
+        all_outputs: *mut f32,
+        n: i32,
+        k: i32,
+        batch: i32,
+        topk: i32,
+        k_padded: i32,
+        input_dim1: i32,
+        stream: *mut c_void,
+    );
+    launch_indexed_moe_forward_iq3_s_q8_1(
+        all_weights: *const c_void,
+        all_inputs: *const c_void,
+        indices: *const u32,
+        all_outputs: *mut f32,
+        n: i32,
+        k: i32,
+        batch: i32,
+        topk: i32,
+        k_padded: i32,
+        input_dim1: i32,
+        stream: *mut c_void,
+    );
+    launch_indexed_moe_forward_iq4_nl_q8_1(
+        all_weights: *const c_void,
+        all_inputs: *const c_void,
+        indices: *const u32,
+        all_outputs: *mut f32,
+        n: i32,
+        k: i32,
+        batch: i32,
+        topk: i32,
+        k_padded: i32,
+        input_dim1: i32,
+        stream: *mut c_void,
+    );
+    launch_indexed_moe_forward_iq4_xs_q8_1(
+        all_weights: *const c_void,
+        all_inputs: *const c_void,
+        indices: *const u32,
+        all_outputs: *mut f32,
+        n: i32,
+        k: i32,
+        batch: i32,
+        topk: i32,
+        k_padded: i32,
+        input_dim1: i32,
+        stream: *mut c_void,
+    );
 
     // Launch indexed MoE forward kernel for Q8_0 weights with Q8_1 input
     launch_indexed_moe_forward_q8_0_q8_1(
@@ -690,6 +742,62 @@ declare_kernel! {
         act_type: i32,
         stream: *mut c_void,
     );
+    launch_moe_gemv_fused_gate_up_iq3_xxs_q8_1(
+        gate_weights: *const c_void,
+        up_weights: *const c_void,
+        all_inputs: *const c_void,
+        indices: *const u32,
+        all_outputs: *mut f32,
+        n: i32,
+        k: i32,
+        batch: i32,
+        topk: i32,
+        k_padded: i32,
+        act_type: i32,
+        stream: *mut c_void,
+    );
+    launch_moe_gemv_fused_gate_up_iq3_s_q8_1(
+        gate_weights: *const c_void,
+        up_weights: *const c_void,
+        all_inputs: *const c_void,
+        indices: *const u32,
+        all_outputs: *mut f32,
+        n: i32,
+        k: i32,
+        batch: i32,
+        topk: i32,
+        k_padded: i32,
+        act_type: i32,
+        stream: *mut c_void,
+    );
+    launch_moe_gemv_fused_gate_up_iq4_nl_q8_1(
+        gate_weights: *const c_void,
+        up_weights: *const c_void,
+        all_inputs: *const c_void,
+        indices: *const u32,
+        all_outputs: *mut f32,
+        n: i32,
+        k: i32,
+        batch: i32,
+        topk: i32,
+        k_padded: i32,
+        act_type: i32,
+        stream: *mut c_void,
+    );
+    launch_moe_gemv_fused_gate_up_iq4_xs_q8_1(
+        gate_weights: *const c_void,
+        up_weights: *const c_void,
+        all_inputs: *const c_void,
+        indices: *const u32,
+        all_outputs: *mut f32,
+        n: i32,
+        k: i32,
+        batch: i32,
+        topk: i32,
+        k_padded: i32,
+        act_type: i32,
+        stream: *mut c_void,
+    );
 
 }
 declare_moe_lora_decode!(
@@ -735,6 +843,22 @@ declare_moe_lora_decode!(
 declare_moe_lora_decode!(
     launch_moe_gemv_gate_up_pair_q6k_q8_1,
     launch_moe_gemv_lora_down_q6k_q8_1
+);
+declare_moe_lora_decode!(
+    launch_moe_gemv_gate_up_pair_iq3_xxs_q8_1,
+    launch_moe_gemv_lora_down_iq3_xxs_q8_1
+);
+declare_moe_lora_decode!(
+    launch_moe_gemv_gate_up_pair_iq3_s_q8_1,
+    launch_moe_gemv_lora_down_iq3_s_q8_1
+);
+declare_moe_lora_decode!(
+    launch_moe_gemv_gate_up_pair_iq4_nl_q8_1,
+    launch_moe_gemv_lora_down_iq4_nl_q8_1
+);
+declare_moe_lora_decode!(
+    launch_moe_gemv_gate_up_pair_iq4_xs_q8_1,
+    launch_moe_gemv_lora_down_iq4_xs_q8_1
 );
 
 // Fused down+aggregate launchers
@@ -898,6 +1022,58 @@ declare_kernel! {
         k_padded: i32,
         stream: *mut c_void,
     );
+    launch_moe_gemv_down_aggregate_iq3_xxs_q8_1(
+        all_weights: *const c_void,
+        all_inputs: *const c_void,
+        indices: *const u32,
+        topk_weights: *const f32,
+        all_outputs: *mut f32,
+        n: i32,
+        k: i32,
+        batch: i32,
+        topk: i32,
+        k_padded: i32,
+        stream: *mut c_void,
+    );
+    launch_moe_gemv_down_aggregate_iq3_s_q8_1(
+        all_weights: *const c_void,
+        all_inputs: *const c_void,
+        indices: *const u32,
+        topk_weights: *const f32,
+        all_outputs: *mut f32,
+        n: i32,
+        k: i32,
+        batch: i32,
+        topk: i32,
+        k_padded: i32,
+        stream: *mut c_void,
+    );
+    launch_moe_gemv_down_aggregate_iq4_nl_q8_1(
+        all_weights: *const c_void,
+        all_inputs: *const c_void,
+        indices: *const u32,
+        topk_weights: *const f32,
+        all_outputs: *mut f32,
+        n: i32,
+        k: i32,
+        batch: i32,
+        topk: i32,
+        k_padded: i32,
+        stream: *mut c_void,
+    );
+    launch_moe_gemv_down_aggregate_iq4_xs_q8_1(
+        all_weights: *const c_void,
+        all_inputs: *const c_void,
+        indices: *const u32,
+        topk_weights: *const f32,
+        all_outputs: *mut f32,
+        n: i32,
+        k: i32,
+        batch: i32,
+        topk: i32,
+        k_padded: i32,
+        stream: *mut c_void,
+    );
 
     // Launchers for the dense GGUF mmvq kernels used by `fast_mmvq`.
 
@@ -1001,6 +1177,50 @@ declare_kernel! {
         stream: *mut c_void,
     );
     launch_mmvq_gguf_q6_k_bf16_plain(
+        vx: *const c_void,
+        vy: *const c_void,
+        dst: *mut c_void,
+        ncols_x: i32,
+        nrows_x: i32,
+        stride_col_y: i32,
+        stride_col_dst: i32,
+        b_size: i32,
+        stream: *mut c_void,
+    );
+    launch_mmvq_gguf_iq3_xxs_bf16_plain(
+        vx: *const c_void,
+        vy: *const c_void,
+        dst: *mut c_void,
+        ncols_x: i32,
+        nrows_x: i32,
+        stride_col_y: i32,
+        stride_col_dst: i32,
+        b_size: i32,
+        stream: *mut c_void,
+    );
+    launch_mmvq_gguf_iq3_s_bf16_plain(
+        vx: *const c_void,
+        vy: *const c_void,
+        dst: *mut c_void,
+        ncols_x: i32,
+        nrows_x: i32,
+        stride_col_y: i32,
+        stride_col_dst: i32,
+        b_size: i32,
+        stream: *mut c_void,
+    );
+    launch_mmvq_gguf_iq4_nl_bf16_plain(
+        vx: *const c_void,
+        vy: *const c_void,
+        dst: *mut c_void,
+        ncols_x: i32,
+        nrows_x: i32,
+        stride_col_y: i32,
+        stride_col_dst: i32,
+        b_size: i32,
+        stream: *mut c_void,
+    );
+    launch_mmvq_gguf_iq4_xs_bf16_plain(
         vx: *const c_void,
         vy: *const c_void,
         dst: *mut c_void,
@@ -1122,6 +1342,50 @@ declare_kernel! {
         b_size: i32,
         stream: *mut c_void,
     );
+    launch_mmvq_gguf_iq3_xxs_f32_plain(
+        vx: *const c_void,
+        vy: *const c_void,
+        dst: *mut c_void,
+        ncols_x: i32,
+        nrows_x: i32,
+        stride_col_y: i32,
+        stride_col_dst: i32,
+        b_size: i32,
+        stream: *mut c_void,
+    );
+    launch_mmvq_gguf_iq3_s_f32_plain(
+        vx: *const c_void,
+        vy: *const c_void,
+        dst: *mut c_void,
+        ncols_x: i32,
+        nrows_x: i32,
+        stride_col_y: i32,
+        stride_col_dst: i32,
+        b_size: i32,
+        stream: *mut c_void,
+    );
+    launch_mmvq_gguf_iq4_nl_f32_plain(
+        vx: *const c_void,
+        vy: *const c_void,
+        dst: *mut c_void,
+        ncols_x: i32,
+        nrows_x: i32,
+        stride_col_y: i32,
+        stride_col_dst: i32,
+        b_size: i32,
+        stream: *mut c_void,
+    );
+    launch_mmvq_gguf_iq4_xs_f32_plain(
+        vx: *const c_void,
+        vy: *const c_void,
+        dst: *mut c_void,
+        ncols_x: i32,
+        nrows_x: i32,
+        stride_col_y: i32,
+        stride_col_dst: i32,
+        b_size: i32,
+        stream: *mut c_void,
+    );
 
     launch_mmvq_gguf_q4_0_f16_plain(
         vx: *const c_void,
@@ -1233,6 +1497,50 @@ declare_kernel! {
         b_size: i32,
         stream: *mut c_void,
     );
+    launch_mmvq_gguf_iq3_xxs_f16_plain(
+        vx: *const c_void,
+        vy: *const c_void,
+        dst: *mut c_void,
+        ncols_x: i32,
+        nrows_x: i32,
+        stride_col_y: i32,
+        stride_col_dst: i32,
+        b_size: i32,
+        stream: *mut c_void,
+    );
+    launch_mmvq_gguf_iq3_s_f16_plain(
+        vx: *const c_void,
+        vy: *const c_void,
+        dst: *mut c_void,
+        ncols_x: i32,
+        nrows_x: i32,
+        stride_col_y: i32,
+        stride_col_dst: i32,
+        b_size: i32,
+        stream: *mut c_void,
+    );
+    launch_mmvq_gguf_iq4_nl_f16_plain(
+        vx: *const c_void,
+        vy: *const c_void,
+        dst: *mut c_void,
+        ncols_x: i32,
+        nrows_x: i32,
+        stride_col_y: i32,
+        stride_col_dst: i32,
+        b_size: i32,
+        stream: *mut c_void,
+    );
+    launch_mmvq_gguf_iq4_xs_f16_plain(
+        vx: *const c_void,
+        vy: *const c_void,
+        dst: *mut c_void,
+        ncols_x: i32,
+        nrows_x: i32,
+        stride_col_y: i32,
+        stride_col_dst: i32,
+        b_size: i32,
+        stream: *mut c_void,
+    );
 
 }
 declare_mmvq_fused_glu!(launch_mmvq_gguf_q4_0_bf16_fused_glu);
@@ -1245,6 +1553,10 @@ declare_mmvq_fused_glu!(launch_mmvq_gguf_q3_k_bf16_fused_glu);
 declare_mmvq_fused_glu!(launch_mmvq_gguf_q4_k_bf16_fused_glu);
 declare_mmvq_fused_glu!(launch_mmvq_gguf_q5_k_bf16_fused_glu);
 declare_mmvq_fused_glu!(launch_mmvq_gguf_q6_k_bf16_fused_glu);
+declare_mmvq_fused_glu!(launch_mmvq_gguf_iq3_xxs_bf16_fused_glu);
+declare_mmvq_fused_glu!(launch_mmvq_gguf_iq3_s_bf16_fused_glu);
+declare_mmvq_fused_glu!(launch_mmvq_gguf_iq4_nl_bf16_fused_glu);
+declare_mmvq_fused_glu!(launch_mmvq_gguf_iq4_xs_bf16_fused_glu);
 
 declare_mmvq_fused_glu!(launch_mmvq_gguf_q4_0_f16_fused_glu);
 declare_mmvq_fused_glu!(launch_mmvq_gguf_q4_1_f16_fused_glu);
@@ -1256,6 +1568,10 @@ declare_mmvq_fused_glu!(launch_mmvq_gguf_q3_k_f16_fused_glu);
 declare_mmvq_fused_glu!(launch_mmvq_gguf_q4_k_f16_fused_glu);
 declare_mmvq_fused_glu!(launch_mmvq_gguf_q5_k_f16_fused_glu);
 declare_mmvq_fused_glu!(launch_mmvq_gguf_q6_k_f16_fused_glu);
+declare_mmvq_fused_glu!(launch_mmvq_gguf_iq3_xxs_f16_fused_glu);
+declare_mmvq_fused_glu!(launch_mmvq_gguf_iq3_s_f16_fused_glu);
+declare_mmvq_fused_glu!(launch_mmvq_gguf_iq4_nl_f16_fused_glu);
+declare_mmvq_fused_glu!(launch_mmvq_gguf_iq4_xs_f16_fused_glu);
 
 declare_mmvq_fused_glu!(launch_mmvq_gguf_q4_0_f32_fused_glu);
 declare_mmvq_fused_glu!(launch_mmvq_gguf_q4_1_f32_fused_glu);
@@ -1267,6 +1583,10 @@ declare_mmvq_fused_glu!(launch_mmvq_gguf_q3_k_f32_fused_glu);
 declare_mmvq_fused_glu!(launch_mmvq_gguf_q4_k_f32_fused_glu);
 declare_mmvq_fused_glu!(launch_mmvq_gguf_q5_k_f32_fused_glu);
 declare_mmvq_fused_glu!(launch_mmvq_gguf_q6_k_f32_fused_glu);
+declare_mmvq_fused_glu!(launch_mmvq_gguf_iq3_xxs_f32_fused_glu);
+declare_mmvq_fused_glu!(launch_mmvq_gguf_iq3_s_f32_fused_glu);
+declare_mmvq_fused_glu!(launch_mmvq_gguf_iq4_nl_f32_fused_glu);
+declare_mmvq_fused_glu!(launch_mmvq_gguf_iq4_xs_f32_fused_glu);
 
 declare_mmvq_fused_qkv!(launch_mmvq_gguf_q4_0_bf16_fused_qkv);
 declare_mmvq_fused_qkv!(launch_mmvq_gguf_q4_1_bf16_fused_qkv);
@@ -1278,6 +1598,10 @@ declare_mmvq_fused_qkv!(launch_mmvq_gguf_q3_k_bf16_fused_qkv);
 declare_mmvq_fused_qkv!(launch_mmvq_gguf_q4_k_bf16_fused_qkv);
 declare_mmvq_fused_qkv!(launch_mmvq_gguf_q5_k_bf16_fused_qkv);
 declare_mmvq_fused_qkv!(launch_mmvq_gguf_q6_k_bf16_fused_qkv);
+declare_mmvq_fused_qkv!(launch_mmvq_gguf_iq3_xxs_bf16_fused_qkv);
+declare_mmvq_fused_qkv!(launch_mmvq_gguf_iq3_s_bf16_fused_qkv);
+declare_mmvq_fused_qkv!(launch_mmvq_gguf_iq4_nl_bf16_fused_qkv);
+declare_mmvq_fused_qkv!(launch_mmvq_gguf_iq4_xs_bf16_fused_qkv);
 
 declare_mmvq_fused_qkv!(launch_mmvq_gguf_q4_0_f16_fused_qkv);
 declare_mmvq_fused_qkv!(launch_mmvq_gguf_q4_1_f16_fused_qkv);
@@ -1289,6 +1613,10 @@ declare_mmvq_fused_qkv!(launch_mmvq_gguf_q3_k_f16_fused_qkv);
 declare_mmvq_fused_qkv!(launch_mmvq_gguf_q4_k_f16_fused_qkv);
 declare_mmvq_fused_qkv!(launch_mmvq_gguf_q5_k_f16_fused_qkv);
 declare_mmvq_fused_qkv!(launch_mmvq_gguf_q6_k_f16_fused_qkv);
+declare_mmvq_fused_qkv!(launch_mmvq_gguf_iq3_xxs_f16_fused_qkv);
+declare_mmvq_fused_qkv!(launch_mmvq_gguf_iq3_s_f16_fused_qkv);
+declare_mmvq_fused_qkv!(launch_mmvq_gguf_iq4_nl_f16_fused_qkv);
+declare_mmvq_fused_qkv!(launch_mmvq_gguf_iq4_xs_f16_fused_qkv);
 
 declare_mmvq_fused_qkv!(launch_mmvq_gguf_q4_0_f32_fused_qkv);
 declare_mmvq_fused_qkv!(launch_mmvq_gguf_q4_1_f32_fused_qkv);
@@ -1300,6 +1628,10 @@ declare_mmvq_fused_qkv!(launch_mmvq_gguf_q3_k_f32_fused_qkv);
 declare_mmvq_fused_qkv!(launch_mmvq_gguf_q4_k_f32_fused_qkv);
 declare_mmvq_fused_qkv!(launch_mmvq_gguf_q5_k_f32_fused_qkv);
 declare_mmvq_fused_qkv!(launch_mmvq_gguf_q6_k_f32_fused_qkv);
+declare_mmvq_fused_qkv!(launch_mmvq_gguf_iq3_xxs_f32_fused_qkv);
+declare_mmvq_fused_qkv!(launch_mmvq_gguf_iq3_s_f32_fused_qkv);
+declare_mmvq_fused_qkv!(launch_mmvq_gguf_iq4_nl_f32_fused_qkv);
+declare_mmvq_fused_qkv!(launch_mmvq_gguf_iq4_xs_f32_fused_qkv);
 
 // BF16 -> Q8_1 quantize
 declare_kernel! {
@@ -1742,6 +2074,86 @@ declare_kernel! {
         warp_size: i32,
         stream: *mut c_void,
     );
+    launch_mmq_gguf_iq3_xxs_moe(
+        tmp_fixup: *mut c_void,
+        x: *const c_void,
+        y: *const c_void,
+        ids_dst: *const i32,
+        expert_bounds: *const i32,
+        dst: *mut c_void,
+        ncols_x: i64,
+        nrows_x: i64,
+        ncols_dst: i64,
+        stride_row_x: i64,
+        stride_col_dst: i64,
+        num_experts: i64,
+        ncols_max: i64,
+        cc: i32,
+        nsm: i32,
+        smpbo: i64,
+        warp_size: i32,
+        stream: *mut c_void,
+    );
+    launch_mmq_gguf_iq3_s_moe(
+        tmp_fixup: *mut c_void,
+        x: *const c_void,
+        y: *const c_void,
+        ids_dst: *const i32,
+        expert_bounds: *const i32,
+        dst: *mut c_void,
+        ncols_x: i64,
+        nrows_x: i64,
+        ncols_dst: i64,
+        stride_row_x: i64,
+        stride_col_dst: i64,
+        num_experts: i64,
+        ncols_max: i64,
+        cc: i32,
+        nsm: i32,
+        smpbo: i64,
+        warp_size: i32,
+        stream: *mut c_void,
+    );
+    launch_mmq_gguf_iq4_nl_moe(
+        tmp_fixup: *mut c_void,
+        x: *const c_void,
+        y: *const c_void,
+        ids_dst: *const i32,
+        expert_bounds: *const i32,
+        dst: *mut c_void,
+        ncols_x: i64,
+        nrows_x: i64,
+        ncols_dst: i64,
+        stride_row_x: i64,
+        stride_col_dst: i64,
+        num_experts: i64,
+        ncols_max: i64,
+        cc: i32,
+        nsm: i32,
+        smpbo: i64,
+        warp_size: i32,
+        stream: *mut c_void,
+    );
+    launch_mmq_gguf_iq4_xs_moe(
+        tmp_fixup: *mut c_void,
+        x: *const c_void,
+        y: *const c_void,
+        ids_dst: *const i32,
+        expert_bounds: *const i32,
+        dst: *mut c_void,
+        ncols_x: i64,
+        nrows_x: i64,
+        ncols_dst: i64,
+        stride_row_x: i64,
+        stride_col_dst: i64,
+        num_experts: i64,
+        ncols_max: i64,
+        cc: i32,
+        nsm: i32,
+        smpbo: i64,
+        warp_size: i32,
+        stream: *mut c_void,
+    );
     launch_mmq_gguf_q2_k(
         tmp_fixup: *mut c_void,
         x: *const c_void,
@@ -1811,6 +2223,74 @@ declare_kernel! {
         stream: *mut c_void,
     );
     launch_mmq_gguf_q6_k(
+        tmp_fixup: *mut c_void,
+        x: *const c_void,
+        y: *const c_void,
+        dst: *mut c_void,
+        ncols_x: i64,
+        nrows_x: i64,
+        ncols_y: i64,
+        stride_row_x: i64,
+        stride_col_dst: i64,
+        cc: i32,
+        nsm: i32,
+        smpbo: i64,
+        warp_size: i32,
+        type_dst: i32,
+        stream: *mut c_void,
+    );
+    launch_mmq_gguf_iq3_xxs(
+        tmp_fixup: *mut c_void,
+        x: *const c_void,
+        y: *const c_void,
+        dst: *mut c_void,
+        ncols_x: i64,
+        nrows_x: i64,
+        ncols_y: i64,
+        stride_row_x: i64,
+        stride_col_dst: i64,
+        cc: i32,
+        nsm: i32,
+        smpbo: i64,
+        warp_size: i32,
+        type_dst: i32,
+        stream: *mut c_void,
+    );
+    launch_mmq_gguf_iq3_s(
+        tmp_fixup: *mut c_void,
+        x: *const c_void,
+        y: *const c_void,
+        dst: *mut c_void,
+        ncols_x: i64,
+        nrows_x: i64,
+        ncols_y: i64,
+        stride_row_x: i64,
+        stride_col_dst: i64,
+        cc: i32,
+        nsm: i32,
+        smpbo: i64,
+        warp_size: i32,
+        type_dst: i32,
+        stream: *mut c_void,
+    );
+    launch_mmq_gguf_iq4_nl(
+        tmp_fixup: *mut c_void,
+        x: *const c_void,
+        y: *const c_void,
+        dst: *mut c_void,
+        ncols_x: i64,
+        nrows_x: i64,
+        ncols_y: i64,
+        stride_row_x: i64,
+        stride_col_dst: i64,
+        cc: i32,
+        nsm: i32,
+        smpbo: i64,
+        warp_size: i32,
+        type_dst: i32,
+        stream: *mut c_void,
+    );
+    launch_mmq_gguf_iq4_xs(
         tmp_fixup: *mut c_void,
         x: *const c_void,
         y: *const c_void,

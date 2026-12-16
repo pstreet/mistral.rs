@@ -383,6 +383,7 @@ pub struct Model {
     max_seq_len: usize,
     mapper: Box<dyn DeviceMapper + Send + Sync>,
     cfg: ModelConfigMetadata,
+    prompt_lookup: Option<crate::speculative::PromptLookupConfig>,
 }
 
 impl Model {
@@ -536,6 +537,7 @@ impl Model {
             embed_tokens.clone()
         };
         Ok(Self {
+            prompt_lookup: None,
             embed_tokens,
             layers,
             norm,
@@ -637,7 +639,7 @@ impl IsqModel for Model {
     }
 }
 
-impl crate::speculative::SpeculativeTargetMixin for Model {}
+crate::speculative::prompt_lookup::prompt_lookup_target!(Model, "Mistral");
 
 impl NormalModel for Model {
     fn forward(

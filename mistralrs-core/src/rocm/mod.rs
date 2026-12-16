@@ -4,6 +4,17 @@ use candle_core::{DType, Result, Shape, Storage, Tensor};
 
 use crate::cuda::ffi::{ck_flash_attn_fwd, ck_flash_attn_splitkv_fwd};
 
+/// CK prefill attention runs when build.rs compiled its instances for the target
+/// arch (`rocm_ck_fa`, always the case with the flash-attn feature), unless
+/// `MISTRALRS_CK_FLASH_ATTN=0` asks for the eager path.
+pub(crate) fn ck_flash_attn_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        (crate::using_flash_attn() || cfg!(rocm_ck_fa))
+            && std::env::var("MISTRALRS_CK_FLASH_ATTN").map_or(true, |v| v != "0")
+    })
+}
+
 /// Try CK flash attention for ROCm prefill.
 ///
 /// Q, K, V must be BSHD (batch, heads, seq_len, head_dim).
@@ -455,21 +466,52 @@ mod tests {
         mode: u8,
         window: Option<usize>,
     ) -> candle_core::Result<()> {
-        let q = Tensor::rand(-1.0, 1.0, (1, heads, sq, dim), dev)?.to_dtype(DType::BF16)?;
-        let k = Tensor::rand(-1.0, 1.0, (1, heads, sk, dim), dev)?.to_dtype(DType::BF16)?;
-        let v = Tensor::rand(-1.0, 1.0, (1, heads, sk, dim), dev)?.to_dtype(DType::BF16)?;
+        check_gqa_case(dev, sq, sk, (heads, heads), dim, scale, 1.0, mode, window)
+    }
+
+    // `heads` is (q heads, kv heads); `q_gain` sharpens the scores, as large
+    // Qwen2.5 logits do. The reference runs in F32 on the CPU.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::too_many_arguments
+    )]
+    fn check_gqa_case(
+        dev: &Device,
+        sq: usize,
+        sk: usize,
+        heads: (usize, usize),
+        dim: usize,
+        scale: f64,
+        q_gain: f64,
+        mode: u8,
+        window: Option<usize>,
+    ) -> candle_core::Result<()> {
+        let (q_heads, kv_heads) = heads;
+        let q = (Tensor::rand(-1.0f32, 1.0, (1, q_heads, sq, dim), dev)? * q_gain)?
+            .to_dtype(DType::BF16)?;
+        let k = Tensor::rand(-1.0f32, 1.0, (1, kv_heads, sk, dim), dev)?.to_dtype(DType::BF16)?;
+        let v = Tensor::rand(-1.0f32, 1.0, (1, kv_heads, sk, dim), dev)?.to_dtype(DType::BF16)?;
         let out = super::ck_flash_attn(&q, &k, &v, scale as f32, mode as i32, window, 0.0)?
             .ok_or_else(|| candle_core::Error::msg("ck_flash_attn returned none"))?;
-        let qf = q.to_dtype(DType::F32)?;
-        let kf = k.to_dtype(DType::F32)?;
-        let vf = v.to_dtype(DType::F32)?;
-        let ref_out = ref_attention(&qf, &kf, &vf, scale, mode, window)?;
-        let max_abs = (out.to_dtype(DType::F32)? - &ref_out)?.abs()?.max_all()?;
+        let cpu = Device::Cpu;
+        let n_rep = q_heads / kv_heads;
+        let repeat = |t: &Tensor| -> candle_core::Result<Tensor> {
+            t.to_device(&cpu)?
+                .to_dtype(DType::F32)?
+                .unsqueeze(2)?
+                .expand((1, kv_heads, n_rep, sk, dim))?
+                .reshape((1, q_heads, sk, dim))
+        };
+        let qf = q.to_device(&cpu)?.to_dtype(DType::F32)?;
+        let ref_out = ref_attention(&qf, &repeat(&k)?, &repeat(&v)?, scale, mode, window)?;
+        let out = out.to_device(&cpu)?.to_dtype(DType::F32)?;
+        let max_abs = (out - &ref_out)?.abs()?.max_all()?;
         let ref_max = ref_out.abs()?.max_all()?.to_scalar::<f32>()?.max(1e-6);
         let rel = max_abs.to_scalar::<f32>()? / ref_max;
         assert!(
             rel < 2e-2,
-            "mode={mode} sq={sq} sk={sk}: rel diff {rel} too large"
+            "mode={mode} sq={sq} sk={sk} heads={heads:?}: rel diff {rel} too large"
         );
         Ok(())
     }
@@ -489,6 +531,37 @@ mod tests {
         check_case(&dev, 16, 16, 2, 128, scale, 1, Some(4))?;
         check_case(&dev, 16, 16, 2, 128, scale, 1, Some(8))?;
         check_case(&dev, 12, 20, 2, 128, scale, 2, Some(6))?;
+        Ok(())
+    }
+
+    // Head dim 256: Qwen3.5 and Qwen4 full-attention layers (16 q / 2 kv heads).
+    #[test]
+    fn ck_flash_attn_matches_reference_d256() -> candle_core::Result<()> {
+        let dev = Device::new_hip(0)?;
+        let scale = 1.0f64 / (256f64.sqrt());
+        for len in [4, 53, 512] {
+            check_gqa_case(&dev, len, len, (16, 2), 256, scale, 1.0, 1, None)?;
+        }
+        check_gqa_case(&dev, 7, 60, (16, 2), 256, scale, 1.0, 2, None)?;
+        Ok(())
+    }
+
+    // Qwen2.5 shapes: 3B has 16 q / 2 kv heads, 7B 28 / 4, both head dim 128.
+    #[test]
+    fn ck_flash_attn_matches_reference_gqa() -> candle_core::Result<()> {
+        let dev = Device::new_hip(0)?;
+        let scale = 1.0f64 / (128f64.sqrt());
+        for heads in [(16, 2), (28, 4)] {
+            for len in [32, 512, 2048] {
+                check_gqa_case(&dev, len, len, heads, 128, scale, 4.0, 1, None)?;
+            }
+            // prefix-cached prompt: the new tokens attend to a cached prefix
+            check_gqa_case(&dev, 100, 612, heads, 128, scale, 4.0, 2, None)?;
+        }
+        // decode steps stay on the eager path
+        let q = Tensor::zeros((1, 16, 1, 128), DType::BF16, &dev)?;
+        let kv = Tensor::zeros((1, 2, 8, 128), DType::BF16, &dev)?;
+        assert!(super::ck_flash_attn(&q, &kv, &kv, scale as f32, 1, None, 0.0)?.is_none());
         Ok(())
     }
 

@@ -553,16 +553,13 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
     return static_cast<float>(raw / 2);
 }
 
-// IQ/MXFP4 lookup table stubs (needed for compilation even though we only instantiate standard quant types)
-// These are device constants from ggml-common.h. We provide minimal stubs.
-// The functions referencing them are only called for IQ/MXFP4 types which we never instantiate.
+// Lookup tables from ggml-common.h; the zeroed ones are stubs for the types never instantiated (IQ1, IQ2).
 static const __device__ int8_t  kvalues_mxfp4[16] = {0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15};
 static const __device__ int8_t  kvalues_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 static const __device__ uint64_t iq2xxs_grid[256] = {0};
 static const __device__ uint64_t iq2xs_grid[512] = {0};
 static const __device__ uint64_t iq2s_grid[1024] = {0};
-static const __device__ uint32_t iq3xxs_grid[256] = {0};
-static const __device__ uint32_t iq3s_grid[512] = {0};
+#include "../iq_tables.cuh"
 static const __device__ uint32_t iq1s_grid_gpu[512] = {0};
 #define IQ1S_DELTA 0.125f
 #define IQ1M_DELTA 0.125f

@@ -942,14 +942,21 @@ extern "C" int vmajor_grouped_warp_gated_delta_rule_recurrence(
 //
 // Shared memory holds:
 //   k_chunk[BT * BK]  -- key vectors for current chunk
-//   kk_dot[BT * BT]   -- dot(k[i], k[j]) lower-triangular matrix
+//   kk_dot[BT * BT]   -- beta[i] * dot(k[i], k[j]) * exp(gcum[i] - gcum[j]) for j < i, then
+//                        dot(q[i], k[j]) for j <= i
 //   gcum[BT]           -- cumulative sum of g within chunk
-//   beta_s[BT]         -- beta values for chunk
-//   q_buf[BK]          -- q vector (loaded one row at a time)
+//   beta_s[BT]         -- beta values for chunk, then exp(g_total - gcum[t])
+//   decay[BT*(BT+1)/2] -- exp(gcum[i] - gcum[j]) for j <= i, packed by rows
+// The terms every V-column shares are computed once per chunk with the expressions each column
+// used to evaluate itself, so the results are unchanged bit for bit.
 //
 // q,k: [BH, S, K]  v: [BH, S, V]  g,beta: [BH, S]
 // state: [BH, K, V] or [BH, V, K] (in/out)  output: [BH, S, V]
 // ============================================================================
+
+template <int BT, int BK> constexpr size_t chunked_gdn_smem_bytes() {
+  return (BT * BK + BT * BT + 2 * BT + BT * (BT + 1) / 2) * sizeof(float);
+}
 
 template <typename StateT, int BT, int BK, int BV, bool VALUE_MAJOR = false>
 __global__ void
@@ -997,7 +1004,7 @@ chunked_gated_delta_rule_kernel(const float *__restrict__ q,    // [BH, S, K]
   float *kk_dot = smem + BT * BK;         // [BT * BT]
   float *gcum = smem + BT * BK + BT * BT; // [BT]
   float *beta_s = gcum + BT;              // [BT]
-  float *q_buf = beta_s + BT;             // [BK]
+  float *decay = beta_s + BT;             // [BT * (BT + 1) / 2]
 
   // Load state column into registers
   float s[BK];
@@ -1040,17 +1047,21 @@ chunked_gated_delta_rule_kernel(const float *__restrict__ q,    // [BH, S, K]
       __syncthreads();
     }
 
-    // === Phase 2: Compute kk_dot[i][j] = dot(k[i], k[j]) for j < i ===
-    // Only lower-triangular entries needed (strictly lower)
+    // === Phase 2: the decays exp(gcum[i] - gcum[j]) for j <= i, and the
+    // forward-substitution weights beta[i] * dot(k[i], k[j]) * decay for j < i ===
     for (int idx = tid; idx < chunk_len * chunk_len; idx += BV) {
       int i = idx / chunk_len;
       int j = idx % chunk_len;
-      if (j < i) {
-        float dot = 0.0f;
-        for (int d = 0; d < BK; d++) {
-          dot = __fmaf_rn(k_chunk[i * BK + d], k_chunk[j * BK + d], dot);
+      if (j <= i) {
+        float decay_ij = expf(gcum[i] - gcum[j]);
+        decay[i * (i + 1) / 2 + j] = decay_ij;
+        if (j < i) {
+          float dot = 0.0f;
+          for (int d = 0; d < BK; d++) {
+            dot = __fmaf_rn(k_chunk[i * BK + d], k_chunk[j * BK + d], dot);
+          }
+          kk_dot[i * BT + j] = beta_s[i] * dot * decay_ij;
         }
-        kk_dot[i * BT + j] = dot;
       }
     }
     __syncthreads();
@@ -1073,50 +1084,61 @@ chunked_gated_delta_rule_kernel(const float *__restrict__ q,    // [BH, S, K]
 
       // Subtract lower-triangular contributions (intra-chunk)
       for (int j = 0; j < i; j++) {
-        float a_ij = beta_i * kk_dot[i * BT + j] * expf(gcum[i] - gcum[j]);
-        rhs -= a_ij * delta[j];
+        rhs -= kk_dot[i * BT + j] * delta[j];
       }
       delta[i] = rhs;
     }
+    __syncthreads();
+
+    // === Phase 4a: dot(q[i], k[j]) for j <= i, shared by every V-column ===
+    for (int idx = tid; idx < chunk_len * chunk_len; idx += BV) {
+      int i = idx / chunk_len;
+      int j = idx % chunk_len;
+      if (j <= i) {
+        const float *q_i = q_bh + (size_t)(chunk_start + i) * BK;
+        float qk_dot = 0.0f;
+        for (int d = 0; d < BK; d++) {
+          qk_dot = __fmaf_rn(q_i[d], k_chunk[j * BK + d], qk_dot);
+        }
+        kk_dot[i * BT + j] = qk_dot;
+      }
+    }
+    __syncthreads();
 
     // === Phase 4: Output computation (per V-column) ===
     for (int i = 0; i < chunk_len; i++) {
-      // Cooperatively load q[i] into shared
-      for (int j = tid; j < BK; j += BV) {
-        q_buf[j] = q_bh[(chunk_start + i) * BK + j];
-      }
-      __syncthreads();
-
+      // Every thread reads the same row: one broadcast load, no barrier.
+      const float *q_i = q_bh + (size_t)(chunk_start + i) * BK;
       float decay_i = expf(gcum[i]);
 
       // Inter-chunk contribution: q[i] @ (state * decay)
       float o_val = 0.0f;
 #pragma unroll
       for (int d = 0; d < BK; d++) {
-        o_val = __fmaf_rn(q_buf[d], s[d] * decay_i, o_val);
+        o_val = __fmaf_rn(q_i[d], s[d] * decay_i, o_val);
       }
 
       // Intra-chunk contribution: sum_{j<=i} dot(q[i], k[j]) * delta[j] *
       // exp(gcum[i] - gcum[j])
+      const float *decay_i_row = decay + i * (i + 1) / 2;
       for (int j = 0; j <= i; j++) {
-        float qk_dot = 0.0f;
-        for (int d = 0; d < BK; d++) {
-          qk_dot = __fmaf_rn(q_buf[d], k_chunk[j * BK + d], qk_dot);
-        }
-        o_val += qk_dot * delta[j] * expf(gcum[i] - gcum[j]);
+        o_val += kk_dot[i * BT + j] * delta[j] * decay_i_row[j];
       }
 
       out_bh[(chunk_start + i) * v_dim + v_idx] = gdn_clamp_out(o_val);
-      __syncthreads();
     }
 
     // === Phase 5: State update for next chunk ===
     float g_total = gcum[chunk_len - 1];
+    if (tid < chunk_len) {
+      beta_s[tid] = expf(g_total - gcum[tid]);
+    }
+    __syncthreads();
 #pragma unroll
     for (int d = 0; d < BK; d++) {
       float s_new = s[d] * expf(g_total);
       for (int t = 0; t < chunk_len; t++) {
-        s_new += k_chunk[t * BK + d] * delta[t] * expf(g_total - gcum[t]);
+        s_new += k_chunk[t * BK + d] * delta[t] * beta_s[t];
       }
       s[d] = s_new;
     }
@@ -1135,6 +1157,23 @@ chunked_gated_delta_rule_kernel(const float *__restrict__ q,    // [BH, S, K]
   }
 }
 
+template <typename StateT, int BT, int BK, int BV, bool VALUE_MAJOR>
+void launch_chunked_kernel(const float *q, const float *k, const float *v,
+                           const float *g, const float *beta, StateT *state,
+                           float *output, int bh, int seq_len, int v_dim,
+                           const int32_t *slot_indices, int num_heads,
+                           cudaStream_t stream) {
+  const size_t smem = chunked_gdn_smem_bytes<BT, BK>();
+  auto kernel = chunked_gated_delta_rule_kernel<StateT, BT, BK, BV, VALUE_MAJOR>;
+  cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                       smem);
+  dim3 grid((v_dim + BV - 1) / BV, bh);
+  dim3 block(BV);
+  kernel<<<grid, block, smem, stream>>>(q, k, v, g, beta, state, output,
+                                        seq_len, v_dim, slot_indices,
+                                        num_heads);
+}
+
 template <typename StateT, bool VALUE_MAJOR = false>
 void launch_chunked_gated_delta_rule_recurrence(
     const float *q, const float *k, const float *v, const float *g,
@@ -1142,39 +1181,21 @@ void launch_chunked_gated_delta_rule_recurrence(
     int k_dim, int v_dim, const int32_t *slot_indices, int num_heads,
     cudaStream_t stream) {
   if (k_dim == 128) {
-    constexpr int BT = 64;
-    constexpr int BK = 128;
-    constexpr int BV = 64;
-    // Shared memory: BT*BK + BT*BT + BT + BT + BK floats
-    size_t smem = (BT * BK + BT * BT + 2 * BT + BK) * sizeof(float);
-
-    // Request extended shared memory
-    auto kernel =
-        chunked_gated_delta_rule_kernel<StateT, BT, BK, BV, VALUE_MAJOR>;
-    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         smem);
-
-    dim3 grid((v_dim + BV - 1) / BV, bh);
-    dim3 block(BV);
-    kernel<<<grid, block, smem, stream>>>(q, k, v, g, beta, state, output,
-                                          seq_len, v_dim, slot_indices,
-                                          num_heads);
+    // A block of 128 V-columns computes the terms the columns share once per head; the block
+    // only takes whole tiles, since its cooperative loads need every thread.
+    if (v_dim % 128 == 0) {
+      launch_chunked_kernel<StateT, 64, 128, 128, VALUE_MAJOR>(
+          q, k, v, g, beta, state, output, bh, seq_len, v_dim, slot_indices,
+          num_heads, stream);
+    } else {
+      launch_chunked_kernel<StateT, 64, 128, 64, VALUE_MAJOR>(
+          q, k, v, g, beta, state, output, bh, seq_len, v_dim, slot_indices,
+          num_heads, stream);
+    }
   } else if (k_dim == 64) {
-    constexpr int BT = 64;
-    constexpr int BK = 64;
-    constexpr int BV = 64;
-    size_t smem = (BT * BK + BT * BT + 2 * BT + BK) * sizeof(float);
-
-    auto kernel =
-        chunked_gated_delta_rule_kernel<StateT, BT, BK, BV, VALUE_MAJOR>;
-    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         smem);
-
-    dim3 grid((v_dim + BV - 1) / BV, bh);
-    dim3 block(BV);
-    kernel<<<grid, block, smem, stream>>>(q, k, v, g, beta, state, output,
-                                          seq_len, v_dim, slot_indices,
-                                          num_heads);
+    launch_chunked_kernel<StateT, 64, 64, 64, VALUE_MAJOR>(
+        q, k, v, g, beta, state, output, bh, seq_len, v_dim, slot_indices,
+        num_heads, stream);
   } else if constexpr (!VALUE_MAJOR) {
     launch_gated_delta_rule_recurrence(q, k, v, g, beta, state, output, bh,
                                        seq_len, k_dim, v_dim, slot_indices,
@@ -1216,7 +1237,7 @@ cudaError_t launch_vmajor_chunked_gated_delta_rule_recurrence(
   constexpr int BT = 64;
   constexpr int BK = 128;
   constexpr int BV = 64;
-  const size_t smem = (BT * BK + BT * BT + 2 * BT + BK) * sizeof(float);
+  const size_t smem = chunked_gdn_smem_bytes<BT, BK>();
   auto kernel = chunked_gated_delta_rule_kernel<StateT, BT, BK, BV, true>;
   const cudaError_t attribute_status = cudaFuncSetAttribute(
       kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
@@ -2699,6 +2720,10 @@ __device__ __forceinline__ float gdn_silu(float x) {
   return x * ex / (1.0f + ex);
 }
 
+__device__ __forceinline__ float gdn_gate_act(float x, int sigmoid_gate) {
+  return sigmoid_gate ? 1.0f / (1.0f + expf(-x)) : gdn_silu(x);
+}
+
 __device__ __forceinline__ float gdn_warp_max(float value, int width = 32) {
 #pragma unroll
   for (int offset = width / 2; offset > 0; offset >>= 1) {
@@ -2744,7 +2769,7 @@ gdn_rmsnorm_gated_kernel(const T *__restrict__ x, const T *__restrict__ gate,
                          int64_t x_stride_1, int64_t x_stride_2,
                          int64_t x_stride_3, int64_t gate_stride_0,
                          int64_t gate_stride_1, int64_t gate_stride_2,
-                         int64_t gate_stride_3, float eps) {
+                         int64_t gate_stride_3, float eps, int sigmoid_gate) {
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
 
@@ -2787,7 +2812,7 @@ gdn_rmsnorm_gated_kernel(const T *__restrict__ x, const T *__restrict__ gate,
         (float)gate[gate_row_offset + (size_t)i * gate_stride_3];
     const float out =
         (float)x[x_row_offset + (size_t)i * x_stride_3] * inv_rms *
-        (float)weight[i] * gdn_silu(gate_val);
+        (float)weight[i] * gdn_gate_act(gate_val, sigmoid_gate);
     out_row[i] = (T)out;
   }
 }
@@ -2798,7 +2823,7 @@ __global__ void gdn_rmsnorm_gated_warp_kernel(
     const T *__restrict__ weight, T *__restrict__ output, int rows,
     int outer_dim_1, int outer_dim_2, int64_t x_stride_0,
     int64_t x_stride_1, int64_t x_stride_2, int64_t gate_stride_0,
-    int64_t gate_stride_1, int64_t gate_stride_2, float eps) {
+    int64_t gate_stride_1, int64_t gate_stride_2, float eps, int sigmoid_gate) {
   const int lane = threadIdx.x;
   const int warp = threadIdx.y;
   const int row = blockIdx.x * ROWS_PER_BLOCK + warp;
@@ -2836,7 +2861,7 @@ __global__ void gdn_rmsnorm_gated_warp_kernel(
 #pragma unroll
   for (int i = lane; i < HIDDEN_DIM; i += 32) {
     out_row[i] = (T)(values[i / 32] * inv_rms * (float)weight[i] *
-                     gdn_silu((float)gate_row[i]));
+                     gdn_gate_act((float)gate_row[i], sigmoid_gate));
   }
 }
 
@@ -2850,7 +2875,7 @@ __global__ void gdn_rmsnorm_gated_quantized_warp_kernel(
     int outer_dim_2, int64_t x_stride_0, int64_t x_stride_1,
     int64_t x_stride_2, int64_t x_stride_3, int64_t gate_stride_0,
     int64_t gate_stride_1, int64_t gate_stride_2, int64_t gate_stride_3,
-    float eps) {
+    float eps, int sigmoid_gate) {
   constexpr int HIDDEN_DIM = GDN_RMSNORM_FAST_HIDDEN;
   const int lane = threadIdx.x;
   const int warp = threadIdx.y;
@@ -2891,7 +2916,7 @@ __global__ void gdn_rmsnorm_gated_quantized_warp_kernel(
   for (int i = lane; i < HIDDEN_DIM; i += 32) {
     rounded[i / 32] = __float2bfloat16_rn(
         values[i / 32] * inv_rms * (float)weight[i] *
-        gdn_silu((float)gate_row[(size_t)i * gate_stride_3]));
+        gdn_gate_act((float)gate_row[(size_t)i * gate_stride_3], sigmoid_gate));
     maximum = fmaxf(maximum, fabsf((float)rounded[i / 32]));
   }
   maximum = gdn_warp_max(maximum);
@@ -2919,7 +2944,7 @@ template <typename T>
 __global__ void gdn_rmsnorm_gated_rows4_kernel(
     const T *__restrict__ x, const T *__restrict__ gate,
     const T *__restrict__ weight, T *__restrict__ output, int rows,
-    float eps) {
+    float eps, int sigmoid_gate) {
   using Vec = gdn_rmsnorm_vec8<T>;
   constexpr int vecs_per_row =
       GDN_RMSNORM_FAST_HIDDEN / GDN_RMSNORM_TILED_VALUES_PER_LANE;
@@ -2982,7 +3007,7 @@ __global__ void gdn_rmsnorm_gated_rows4_kernel(
       result.data[i] =
           (T)((float)first_value.data[i] * first_inv_rms *
               (float)weight_value.data[i] *
-              gdn_silu((float)gate_value.data[i]));
+              gdn_gate_act((float)gate_value.data[i], sigmoid_gate));
     }
     reinterpret_cast<Vec *>(output)[first_row * vecs_per_row + lane_in_half] =
         result;
@@ -2996,7 +3021,7 @@ __global__ void gdn_rmsnorm_gated_rows4_kernel(
       result.data[i] =
           (T)((float)second_value.data[i] * second_inv_rms *
               (float)weight_value.data[i] *
-              gdn_silu((float)gate_value.data[i]));
+              gdn_gate_act((float)gate_value.data[i], sigmoid_gate));
     }
     reinterpret_cast<Vec *>(
         output)[second_row * vecs_per_row + lane_in_half] = result;
@@ -3008,7 +3033,8 @@ __global__ void gdn_rmsnorm_gated_quantized_rows4_kernel(
     const __nv_bfloat16 *__restrict__ gate,
     const __nv_bfloat16 *__restrict__ weight,
     gdn_fp8_e4m3 *__restrict__ output, float *__restrict__ scales, int rows,
-    int groups, int scale_stride_m, int scale_layout, float eps) {
+    int groups, int scale_stride_m, int scale_layout, float eps,
+    int sigmoid_gate) {
   using Vec = gdn_rmsnorm_vec8<__nv_bfloat16>;
   constexpr int vecs_per_row =
       GDN_RMSNORM_FAST_HIDDEN / GDN_RMSNORM_TILED_VALUES_PER_LANE;
@@ -3073,7 +3099,7 @@ __global__ void gdn_rmsnorm_gated_quantized_rows4_kernel(
     for (int i = 0; i < GDN_RMSNORM_TILED_VALUES_PER_LANE; ++i) {
       rounded[i] = __float2bfloat16_rn(
           (float)values[row_index].data[i] * inv_rms[row_index] *
-          (float)weight_value.data[i] * gdn_silu((float)gate_value.data[i]));
+          (float)weight_value.data[i] * gdn_gate_act((float)gate_value.data[i], sigmoid_gate));
       maximum = fmaxf(maximum, fabsf((float)rounded[i]));
     }
     maximum = gdn_warp_max(maximum, GDN_RMSNORM_TILED_LANES_PER_ROW);
@@ -3119,7 +3145,8 @@ extern "C" void gdn_rmsnorm_gated(const void *x, const void *gate,
                                   int64_t x_stride_1, int64_t x_stride_2,
                                   int64_t x_stride_3, int64_t gate_stride_0,
                                   int64_t gate_stride_1, int64_t gate_stride_2,
-                                  int64_t gate_stride_3, float eps, int dtype,
+                                  int64_t gate_stride_3, float eps,
+                                  int sigmoid_gate, int dtype,
                                   int64_t stream) {
   const cudaStream_t custream = (cudaStream_t)stream;
   const bool use_warp_kernel =
@@ -3142,7 +3169,7 @@ extern "C" void gdn_rmsnorm_gated(const void *x, const void *gate,
                             GDN_RMSNORM_TILED_ROWS_PER_BLOCK);
       gdn_rmsnorm_gated_rows4_kernel<<<rows4_grid, rows4_block, 0, custream>>>(
           (const __half *)x, (const __half *)gate, (const __half *)weight,
-          (__half *)output, rows, eps);
+          (__half *)output, rows, eps, sigmoid_gate);
       return;
     }
     if (dtype != 0 && use_rows4_kernel &&
@@ -3155,7 +3182,8 @@ extern "C" void gdn_rmsnorm_gated(const void *x, const void *gate,
                             GDN_RMSNORM_TILED_ROWS_PER_BLOCK);
       gdn_rmsnorm_gated_rows4_kernel<<<rows4_grid, rows4_block, 0, custream>>>(
           (const __nv_bfloat16 *)x, (const __nv_bfloat16 *)gate,
-          (const __nv_bfloat16 *)weight, (__nv_bfloat16 *)output, rows, eps);
+          (const __nv_bfloat16 *)weight, (__nv_bfloat16 *)output, rows, eps,
+          sigmoid_gate);
       return;
     }
 
@@ -3169,7 +3197,7 @@ extern "C" void gdn_rmsnorm_gated(const void *x, const void *gate,
               (const __half *)x, (const __half *)gate,
               (const __half *)weight, (__half *)output, rows, outer_dim_1,
               outer_dim_2, x_stride_0, x_stride_1, x_stride_2, gate_stride_0,
-              gate_stride_1, gate_stride_2, eps);
+              gate_stride_1, gate_stride_2, eps, sigmoid_gate);
     } else {
       gdn_rmsnorm_gated_warp_kernel<
           __nv_bfloat16, GDN_RMSNORM_FAST_HIDDEN,
@@ -3178,7 +3206,7 @@ extern "C" void gdn_rmsnorm_gated(const void *x, const void *gate,
               (const __nv_bfloat16 *)x, (const __nv_bfloat16 *)gate,
               (const __nv_bfloat16 *)weight, (__nv_bfloat16 *)output, rows,
               outer_dim_1, outer_dim_2, x_stride_0, x_stride_1, x_stride_2,
-              gate_stride_0, gate_stride_1, gate_stride_2, eps);
+              gate_stride_0, gate_stride_1, gate_stride_2, eps, sigmoid_gate);
     }
     return;
   }
@@ -3191,14 +3219,14 @@ extern "C" void gdn_rmsnorm_gated(const void *x, const void *gate,
         (const __half *)x, (const __half *)gate, (const __half *)weight,
         (__half *)output, rows, hidden_dim, outer_dim_1, outer_dim_2,
         x_stride_0, x_stride_1, x_stride_2, x_stride_3, gate_stride_0,
-        gate_stride_1, gate_stride_2, gate_stride_3, eps);
+        gate_stride_1, gate_stride_2, gate_stride_3, eps, sigmoid_gate);
   } else {
     gdn_rmsnorm_gated_kernel<__nv_bfloat16><<<grid, block, 0, custream>>>(
         (const __nv_bfloat16 *)x, (const __nv_bfloat16 *)gate,
         (const __nv_bfloat16 *)weight, (__nv_bfloat16 *)output, rows,
         hidden_dim, outer_dim_1, outer_dim_2, x_stride_0, x_stride_1,
         x_stride_2, x_stride_3, gate_stride_0, gate_stride_1, gate_stride_2,
-        gate_stride_3, eps);
+        gate_stride_3, eps, sigmoid_gate);
   }
 }
 
@@ -3208,7 +3236,7 @@ extern "C" void gdn_rmsnorm_gated_quantized_bf16(
     int scale_layout, int outer_dim_1, int outer_dim_2, int64_t x_stride_0,
     int64_t x_stride_1, int64_t x_stride_2, int64_t x_stride_3,
     int64_t gate_stride_0, int64_t gate_stride_1, int64_t gate_stride_2,
-    int64_t gate_stride_3, float eps, int64_t stream) {
+    int64_t gate_stride_3, float eps, int sigmoid_gate, int64_t stream) {
   const cudaStream_t custream = (cudaStream_t)stream;
   const bool use_rows4_kernel =
       rows >= GDN_RMSNORM_TILED_MIN_ROWS &&
@@ -3227,7 +3255,7 @@ extern "C" void gdn_rmsnorm_gated_quantized_bf16(
     gdn_rmsnorm_gated_quantized_rows4_kernel<<<grid, block, 0, custream>>>(
         (const __nv_bfloat16 *)x, (const __nv_bfloat16 *)gate,
         (const __nv_bfloat16 *)weight, (gdn_fp8_e4m3 *)output, scales, rows,
-        groups, scale_stride_m, scale_layout, eps);
+        groups, scale_stride_m, scale_layout, eps, sigmoid_gate);
     return;
   }
 
@@ -3240,7 +3268,8 @@ extern "C" void gdn_rmsnorm_gated_quantized_bf16(
           (const __nv_bfloat16 *)weight, (gdn_fp8_e4m3 *)output, scales,
           rows, groups, scale_stride_m, scale_layout, outer_dim_1,
           outer_dim_2, x_stride_0, x_stride_1, x_stride_2, x_stride_3,
-          gate_stride_0, gate_stride_1, gate_stride_2, gate_stride_3, eps);
+          gate_stride_0, gate_stride_1, gate_stride_2, gate_stride_3, eps,
+          sigmoid_gate);
 }
 
 // ============================================================================
@@ -3966,7 +3995,8 @@ __global__ __launch_bounds__(GDN_SPEC_FUSED_THREADS, 2)
         int64_t gate_stride_b, int64_t gate_stride_s,
         int64_t gate_stride_h, int64_t gate_stride_v, int batch_size,
         int seq_len, int num_k_heads, int num_v_heads,
-        int checkpoint_lanes, int tiled_v_heads, float norm_eps) {
+        int checkpoint_lanes, int tiled_v_heads, float norm_eps,
+        int sigmoid_gate) {
   constexpr int K = GDN_DECODE_VALUE_MAJOR_K;
   constexpr int V = GDN_DECODE_VALUE_MAJOR_V;
   constexpr int VALUES_PER_WARP = GDN_SPEC_FUSED_VALUES_PER_WARP;
@@ -4462,14 +4492,14 @@ __global__ __launch_bounds__(GDN_SPEC_FUSED_THREADS, 2)
           (size_t)value_head * gate_stride_h +
           (size_t)value * gate_stride_v;
       const float gate_value = (float)gate[gate_offset];
-      const float silu_gate = gdn_silu(gate_value);
+      const float gate_act = gdn_gate_act(gate_value, sigmoid_gate);
       const size_t output_offset =
           (((size_t)batch_idx * seq_len + position) * num_v_heads +
            value_head) *
               V +
           value;
       rounded[i] = (T)(output_values[i] * rstd * (float)norm_weight[value] *
-                       silu_gate);
+                       gate_act);
       maximum = fmaxf(maximum, fabsf((float)rounded[i]));
       if (quantized_output == nullptr) {
         output[output_offset] = rounded[i];
@@ -5308,7 +5338,7 @@ void launch_gdn_speculative_recurrence_checkpoints(
     int64_t gate_stride_b, int64_t gate_stride_s, int64_t gate_stride_h,
     int64_t gate_stride_v, int batch_size, int seq_len, int num_k_heads,
     int num_v_heads, int head_k_dim, int head_v_dim, int checkpoint_lanes,
-    int tiled_v_heads, int value_major, float norm_eps,
+    int tiled_v_heads, int value_major, float norm_eps, int sigmoid_gate,
     cudaStream_t stream) {
   const bool batch_transitions = transition_delta != nullptr;
   const bool direct_transitions = slot_indexed_transitions != 0;
@@ -5357,7 +5387,8 @@ void launch_gdn_speculative_recurrence_checkpoints(
       max_pending_rows, pending_capacity, b_stride_b, b_stride_s,            \
       b_stride_h, a_stride_b, a_stride_s, a_stride_h, gate_stride_b,         \
       gate_stride_s, gate_stride_h, gate_stride_v, batch_size, seq_len,      \
-      num_k_heads, num_v_heads, checkpoint_lanes, tiled_v_heads, norm_eps)
+      num_k_heads, num_v_heads, checkpoint_lanes, tiled_v_heads, norm_eps, \
+      sigmoid_gate)
     if (direct_transitions) {
       if (paired_reductions) {
         GDN_LAUNCH_SPEC_RECURRENCE(true, true);
@@ -5428,7 +5459,7 @@ void dispatch_gdn_speculative_recurrence_checkpoints(
     int64_t gate_stride_b, int64_t gate_stride_s, int64_t gate_stride_h,
     int64_t gate_stride_v, int batch_size, int seq_len, int num_k_heads,
     int num_v_heads, int head_k_dim, int head_v_dim, int checkpoint_lanes,
-    int tiled_v_heads, int value_major, float norm_eps, int state_dtype,
+    int tiled_v_heads, int value_major, float norm_eps, int sigmoid_gate, int state_dtype,
     cudaStream_t stream) {
   if (state_dtype == GDN_STATE_DTYPE_F16) {
     launch_gdn_speculative_recurrence_checkpoints(
@@ -5443,7 +5474,7 @@ void dispatch_gdn_speculative_recurrence_checkpoints(
         a_stride_h, gate_stride_b, gate_stride_s, gate_stride_h,
         gate_stride_v, batch_size, seq_len, num_k_heads, num_v_heads,
         head_k_dim, head_v_dim, checkpoint_lanes, tiled_v_heads, value_major,
-        norm_eps, stream);
+        norm_eps, sigmoid_gate, stream);
   } else if (state_dtype == GDN_STATE_DTYPE_BF16) {
     launch_gdn_speculative_recurrence_checkpoints(
         mixed_qkv, b, a, a_log, dt_bias, (__nv_bfloat16 *)state_pool, output,
@@ -5457,7 +5488,7 @@ void dispatch_gdn_speculative_recurrence_checkpoints(
         a_stride_h, gate_stride_b, gate_stride_s, gate_stride_h,
         gate_stride_v, batch_size, seq_len, num_k_heads, num_v_heads,
         head_k_dim, head_v_dim, checkpoint_lanes, tiled_v_heads, value_major,
-        norm_eps, stream);
+        norm_eps, sigmoid_gate, stream);
   } else {
     launch_gdn_speculative_recurrence_checkpoints(
         mixed_qkv, b, a, a_log, dt_bias, (float *)state_pool, output,
@@ -5471,7 +5502,7 @@ void dispatch_gdn_speculative_recurrence_checkpoints(
         a_stride_h, gate_stride_b, gate_stride_s, gate_stride_h,
         gate_stride_v, batch_size, seq_len, num_k_heads, num_v_heads,
         head_k_dim, head_v_dim, checkpoint_lanes, tiled_v_heads, value_major,
-        norm_eps, stream);
+        norm_eps, sigmoid_gate, stream);
   }
 }
 
@@ -5493,7 +5524,7 @@ extern "C" void gdn_speculative_recurrence_checkpoints(
     int64_t gate_stride_b, int64_t gate_stride_s, int64_t gate_stride_h,
     int64_t gate_stride_v, int batch_size, int seq_len, int num_k_heads,
     int num_v_heads, int head_k_dim, int head_v_dim, int checkpoint_lanes,
-    int tiled_v_heads, int value_major, float norm_eps, int dtype,
+    int tiled_v_heads, int value_major, float norm_eps, int sigmoid_gate, int dtype,
     int state_dtype, int64_t stream) {
   const cudaStream_t custream = (cudaStream_t)stream;
   if (dtype == 0) {
@@ -5510,7 +5541,7 @@ extern "C" void gdn_speculative_recurrence_checkpoints(
         b_stride_h, a_stride_b, a_stride_s, a_stride_h, gate_stride_b,
         gate_stride_s, gate_stride_h, gate_stride_v, batch_size, seq_len,
         num_k_heads, num_v_heads, head_k_dim, head_v_dim, checkpoint_lanes,
-        tiled_v_heads, value_major, norm_eps, state_dtype, custream);
+        tiled_v_heads, value_major, norm_eps, sigmoid_gate, state_dtype, custream);
   } else {
     dispatch_gdn_speculative_recurrence_checkpoints(
         (const __nv_bfloat16 *)mixed_qkv, (const __nv_bfloat16 *)b,
@@ -5527,7 +5558,7 @@ extern "C" void gdn_speculative_recurrence_checkpoints(
         a_stride_h, gate_stride_b, gate_stride_s, gate_stride_h,
         gate_stride_v, batch_size, seq_len, num_k_heads, num_v_heads,
         head_k_dim, head_v_dim, checkpoint_lanes, tiled_v_heads, value_major,
-        norm_eps, state_dtype, custream);
+        norm_eps, sigmoid_gate, state_dtype, custream);
   }
 }
 

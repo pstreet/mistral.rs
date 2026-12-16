@@ -14,7 +14,7 @@ use candle_core::hip_backend::{
 };
 use candle_core::{
     quantized::{GgmlDType, QTensor},
-    DType, Device, Result, Shape, Storage, Tensor,
+    DType, Device, GpuArch, Result, Shape, Storage, Tensor,
 };
 
 use super::ffi;
@@ -53,11 +53,32 @@ pub fn supports(dtype: GgmlDType) -> bool {
             | GgmlDType::Q4K
             | GgmlDType::Q5K
             | GgmlDType::Q6K
+            | GgmlDType::IQ3XXS
+            | GgmlDType::IQ3S
+            | GgmlDType::IQ4NL
+            | GgmlDType::IQ4XS
     )
 }
 
 /// Maximum flattened batch handled by the Hip launcher table.
 pub const MMVQ_MAX_BATCH: usize = 8;
+
+/// Largest flattened batch `dtype` should run on mmvq; larger batches go to MMQ when it is
+/// available. On RDNA3 discrete GPUs (gfx110x) the multi-column mmvq kernels unpack the weights
+/// again for every column and slow down almost linearly with the batch, while MMQ stays flat.
+/// gfx1102, 7B shapes at M = 6 (a speculative verify): Q4_K 18944x3584 949 -> 279 us,
+/// Q6_K 530 -> 389 us, Q8_0 3584x18944 393 -> 374 us; at M = 2 (Q4_K) and M = 4 (Q6_K, Q8_0)
+/// the two are even.
+pub fn max_batch(dtype: GgmlDType, arch: GpuArch) -> usize {
+    if !matches!(arch, GpuArch::Rocm { gfx: (11, 0, _) }) {
+        return MMVQ_MAX_BATCH;
+    }
+    match dtype {
+        GgmlDType::Q4K => 2,
+        GgmlDType::Q6K | GgmlDType::Q8_0 => 4,
+        _ => MMVQ_MAX_BATCH,
+    }
+}
 
 struct WorkspaceSlot {
     slice: CudaSlice<u8>,
@@ -144,6 +165,10 @@ fn plain_launcher_bf16(dtype: GgmlDType) -> Option<PlainLauncher> {
         GgmlDType::Q4K => ffi::launch_mmvq_gguf_q4_k_bf16_plain,
         GgmlDType::Q5K => ffi::launch_mmvq_gguf_q5_k_bf16_plain,
         GgmlDType::Q6K => ffi::launch_mmvq_gguf_q6_k_bf16_plain,
+        GgmlDType::IQ3XXS => ffi::launch_mmvq_gguf_iq3_xxs_bf16_plain,
+        GgmlDType::IQ3S => ffi::launch_mmvq_gguf_iq3_s_bf16_plain,
+        GgmlDType::IQ4NL => ffi::launch_mmvq_gguf_iq4_nl_bf16_plain,
+        GgmlDType::IQ4XS => ffi::launch_mmvq_gguf_iq4_xs_bf16_plain,
         _ => return None,
     };
     Some(f)
@@ -161,6 +186,10 @@ fn plain_launcher_f16(dtype: GgmlDType) -> Option<PlainLauncher> {
         GgmlDType::Q4K => ffi::launch_mmvq_gguf_q4_k_f16_plain,
         GgmlDType::Q5K => ffi::launch_mmvq_gguf_q5_k_f16_plain,
         GgmlDType::Q6K => ffi::launch_mmvq_gguf_q6_k_f16_plain,
+        GgmlDType::IQ3XXS => ffi::launch_mmvq_gguf_iq3_xxs_f16_plain,
+        GgmlDType::IQ3S => ffi::launch_mmvq_gguf_iq3_s_f16_plain,
+        GgmlDType::IQ4NL => ffi::launch_mmvq_gguf_iq4_nl_f16_plain,
+        GgmlDType::IQ4XS => ffi::launch_mmvq_gguf_iq4_xs_f16_plain,
         _ => return None,
     };
     Some(f)
@@ -178,6 +207,10 @@ fn plain_launcher_f32(dtype: GgmlDType) -> Option<PlainLauncher> {
         GgmlDType::Q4K => ffi::launch_mmvq_gguf_q4_k_f32_plain,
         GgmlDType::Q5K => ffi::launch_mmvq_gguf_q5_k_f32_plain,
         GgmlDType::Q6K => ffi::launch_mmvq_gguf_q6_k_f32_plain,
+        GgmlDType::IQ3XXS => ffi::launch_mmvq_gguf_iq3_xxs_f32_plain,
+        GgmlDType::IQ3S => ffi::launch_mmvq_gguf_iq3_s_f32_plain,
+        GgmlDType::IQ4NL => ffi::launch_mmvq_gguf_iq4_nl_f32_plain,
+        GgmlDType::IQ4XS => ffi::launch_mmvq_gguf_iq4_xs_f32_plain,
         _ => return None,
     };
     Some(f)
@@ -226,6 +259,10 @@ fn fused_glu_launcher(input_ty: DType, dtype: GgmlDType) -> Option<FusedGluLaunc
         (DType::BF16, GgmlDType::Q4K) => Some(ffi::launch_mmvq_gguf_q4_k_bf16_fused_glu),
         (DType::BF16, GgmlDType::Q5K) => Some(ffi::launch_mmvq_gguf_q5_k_bf16_fused_glu),
         (DType::BF16, GgmlDType::Q6K) => Some(ffi::launch_mmvq_gguf_q6_k_bf16_fused_glu),
+        (DType::BF16, GgmlDType::IQ3XXS) => Some(ffi::launch_mmvq_gguf_iq3_xxs_bf16_fused_glu),
+        (DType::BF16, GgmlDType::IQ3S) => Some(ffi::launch_mmvq_gguf_iq3_s_bf16_fused_glu),
+        (DType::BF16, GgmlDType::IQ4NL) => Some(ffi::launch_mmvq_gguf_iq4_nl_bf16_fused_glu),
+        (DType::BF16, GgmlDType::IQ4XS) => Some(ffi::launch_mmvq_gguf_iq4_xs_bf16_fused_glu),
 
         (DType::F16, GgmlDType::Q4_0) => Some(ffi::launch_mmvq_gguf_q4_0_f16_fused_glu),
         (DType::F16, GgmlDType::Q4_1) => Some(ffi::launch_mmvq_gguf_q4_1_f16_fused_glu),
@@ -237,6 +274,10 @@ fn fused_glu_launcher(input_ty: DType, dtype: GgmlDType) -> Option<FusedGluLaunc
         (DType::F16, GgmlDType::Q4K) => Some(ffi::launch_mmvq_gguf_q4_k_f16_fused_glu),
         (DType::F16, GgmlDType::Q5K) => Some(ffi::launch_mmvq_gguf_q5_k_f16_fused_glu),
         (DType::F16, GgmlDType::Q6K) => Some(ffi::launch_mmvq_gguf_q6_k_f16_fused_glu),
+        (DType::F16, GgmlDType::IQ3XXS) => Some(ffi::launch_mmvq_gguf_iq3_xxs_f16_fused_glu),
+        (DType::F16, GgmlDType::IQ3S) => Some(ffi::launch_mmvq_gguf_iq3_s_f16_fused_glu),
+        (DType::F16, GgmlDType::IQ4NL) => Some(ffi::launch_mmvq_gguf_iq4_nl_f16_fused_glu),
+        (DType::F16, GgmlDType::IQ4XS) => Some(ffi::launch_mmvq_gguf_iq4_xs_f16_fused_glu),
 
         (DType::F32, GgmlDType::Q4_0) => Some(ffi::launch_mmvq_gguf_q4_0_f32_fused_glu),
         (DType::F32, GgmlDType::Q4_1) => Some(ffi::launch_mmvq_gguf_q4_1_f32_fused_glu),
@@ -248,6 +289,10 @@ fn fused_glu_launcher(input_ty: DType, dtype: GgmlDType) -> Option<FusedGluLaunc
         (DType::F32, GgmlDType::Q4K) => Some(ffi::launch_mmvq_gguf_q4_k_f32_fused_glu),
         (DType::F32, GgmlDType::Q5K) => Some(ffi::launch_mmvq_gguf_q5_k_f32_fused_glu),
         (DType::F32, GgmlDType::Q6K) => Some(ffi::launch_mmvq_gguf_q6_k_f32_fused_glu),
+        (DType::F32, GgmlDType::IQ3XXS) => Some(ffi::launch_mmvq_gguf_iq3_xxs_f32_fused_glu),
+        (DType::F32, GgmlDType::IQ3S) => Some(ffi::launch_mmvq_gguf_iq3_s_f32_fused_glu),
+        (DType::F32, GgmlDType::IQ4NL) => Some(ffi::launch_mmvq_gguf_iq4_nl_f32_fused_glu),
+        (DType::F32, GgmlDType::IQ4XS) => Some(ffi::launch_mmvq_gguf_iq4_xs_f32_fused_glu),
         _ => None,
     }
 }
@@ -264,6 +309,10 @@ fn fused_qkv_launcher(input_ty: DType, dtype: GgmlDType) -> Option<FusedQkvLaunc
         (DType::BF16, GgmlDType::Q4K) => Some(ffi::launch_mmvq_gguf_q4_k_bf16_fused_qkv),
         (DType::BF16, GgmlDType::Q5K) => Some(ffi::launch_mmvq_gguf_q5_k_bf16_fused_qkv),
         (DType::BF16, GgmlDType::Q6K) => Some(ffi::launch_mmvq_gguf_q6_k_bf16_fused_qkv),
+        (DType::BF16, GgmlDType::IQ3XXS) => Some(ffi::launch_mmvq_gguf_iq3_xxs_bf16_fused_qkv),
+        (DType::BF16, GgmlDType::IQ3S) => Some(ffi::launch_mmvq_gguf_iq3_s_bf16_fused_qkv),
+        (DType::BF16, GgmlDType::IQ4NL) => Some(ffi::launch_mmvq_gguf_iq4_nl_bf16_fused_qkv),
+        (DType::BF16, GgmlDType::IQ4XS) => Some(ffi::launch_mmvq_gguf_iq4_xs_bf16_fused_qkv),
 
         (DType::F16, GgmlDType::Q4_0) => Some(ffi::launch_mmvq_gguf_q4_0_f16_fused_qkv),
         (DType::F16, GgmlDType::Q4_1) => Some(ffi::launch_mmvq_gguf_q4_1_f16_fused_qkv),
@@ -275,6 +324,10 @@ fn fused_qkv_launcher(input_ty: DType, dtype: GgmlDType) -> Option<FusedQkvLaunc
         (DType::F16, GgmlDType::Q4K) => Some(ffi::launch_mmvq_gguf_q4_k_f16_fused_qkv),
         (DType::F16, GgmlDType::Q5K) => Some(ffi::launch_mmvq_gguf_q5_k_f16_fused_qkv),
         (DType::F16, GgmlDType::Q6K) => Some(ffi::launch_mmvq_gguf_q6_k_f16_fused_qkv),
+        (DType::F16, GgmlDType::IQ3XXS) => Some(ffi::launch_mmvq_gguf_iq3_xxs_f16_fused_qkv),
+        (DType::F16, GgmlDType::IQ3S) => Some(ffi::launch_mmvq_gguf_iq3_s_f16_fused_qkv),
+        (DType::F16, GgmlDType::IQ4NL) => Some(ffi::launch_mmvq_gguf_iq4_nl_f16_fused_qkv),
+        (DType::F16, GgmlDType::IQ4XS) => Some(ffi::launch_mmvq_gguf_iq4_xs_f16_fused_qkv),
 
         (DType::F32, GgmlDType::Q4_0) => Some(ffi::launch_mmvq_gguf_q4_0_f32_fused_qkv),
         (DType::F32, GgmlDType::Q4_1) => Some(ffi::launch_mmvq_gguf_q4_1_f32_fused_qkv),
@@ -286,6 +339,10 @@ fn fused_qkv_launcher(input_ty: DType, dtype: GgmlDType) -> Option<FusedQkvLaunc
         (DType::F32, GgmlDType::Q4K) => Some(ffi::launch_mmvq_gguf_q4_k_f32_fused_qkv),
         (DType::F32, GgmlDType::Q5K) => Some(ffi::launch_mmvq_gguf_q5_k_f32_fused_qkv),
         (DType::F32, GgmlDType::Q6K) => Some(ffi::launch_mmvq_gguf_q6_k_f32_fused_qkv),
+        (DType::F32, GgmlDType::IQ3XXS) => Some(ffi::launch_mmvq_gguf_iq3_xxs_f32_fused_qkv),
+        (DType::F32, GgmlDType::IQ3S) => Some(ffi::launch_mmvq_gguf_iq3_s_f32_fused_qkv),
+        (DType::F32, GgmlDType::IQ4NL) => Some(ffi::launch_mmvq_gguf_iq4_nl_f32_fused_qkv),
+        (DType::F32, GgmlDType::IQ4XS) => Some(ffi::launch_mmvq_gguf_iq4_xs_f32_fused_qkv),
         _ => None,
     }
 }
@@ -1080,11 +1137,16 @@ mod tests {
         // batch. Small-shape tests pass while these sizes NaN in serving.
         let hip = Device::new_hip(0)?;
         const K: usize = 2048;
-        let cases: [(GgmlDType, usize, usize); 4] = [
+        // The last four run the RDNA3 few-warp geometry: one warp from 4096 blocks, two below.
+        let cases: [(GgmlDType, usize, usize); 8] = [
             (GgmlDType::Q4K, 4096, 2048),
             (GgmlDType::Q4K, 2048, 2048),
             (GgmlDType::Q6K, 512, 2048),
             (GgmlDType::Q5K, 2048, 2048),
+            (GgmlDType::Q5K, 12288, 2048),
+            (GgmlDType::Q4K, 8192, 2048),
+            (GgmlDType::Q6K, 8192, 256),
+            (GgmlDType::Q6K, 512, 256),
         ];
         for (dtype, rows, k) in cases {
             let w = Arc::new(QTensor::quantize_onto(
@@ -1209,6 +1271,125 @@ mod tests {
                 candle_nn::Linear::new(patterned((rows, k), 11, 0.03)?, None),
             ))?;
             assert_close(&got, &expected.forward(&xs.to_device(&Device::Cpu)?)?)?;
+        }
+        Ok(())
+    }
+
+    // Activations Q8_1 holds exactly, whether it groups 32 values (mmvq) or 128
+    // (MMQ): integers in [-15, 15] times 2^-6, one element per 32 at +-127
+    // (alternating, so 128-value sums stay small) so that d = amax / 127 = 2^-6,
+    // and every block sum fits f16. The GPU result then differs from an F64
+    // product over the dequantized weights only by F32 accumulation order.
+    fn q8_1_exact_input(m: usize, k: usize) -> Result<Tensor> {
+        let values = (0..m * k)
+            .map(|index| {
+                let block = index / 32;
+                let q: i32 = if index % 32 == block * 7 % 32 {
+                    if block % 2 == 0 {
+                        127
+                    } else {
+                        -127
+                    }
+                } else {
+                    ((index * 37 + block * 11) % 31) as i32 - 15
+                };
+                q as f32 / 64.0
+            })
+            .collect::<Vec<_>>();
+        Tensor::from_vec(values, (m, k), &Device::Cpu)
+    }
+
+    // Decode (M = 1, 4), speculative-verify (M = 6) and prefill-sized (M = 32) GGUF
+    // matmuls at the Qwen2.5-3B/7B reduction sizes, through the real dispatch, F32 in
+    // and out.
+    #[test]
+    fn hip_gguf_matmul_matches_f64_reference_at_model_sizes() -> Result<()> {
+        let hip = Device::new_hip(0)?;
+        let arch = crate::gguf::fast_mmq::device_arch(&hip)?;
+        const ROWS: usize = 512;
+        for dtype in [
+            GgmlDType::Q4_0,
+            GgmlDType::Q8_0,
+            GgmlDType::Q4K,
+            GgmlDType::Q6K,
+        ] {
+            for k in [2048, 3584, 11008, 18944] {
+                let w = Arc::new(QTensor::quantize_onto(
+                    &patterned((ROWS, k), 11, 0.03)?,
+                    dtype,
+                    &hip,
+                )?);
+                let w_ref = w
+                    .dequantize(&hip)?
+                    .to_device(&Device::Cpu)?
+                    .to_dtype(DType::F64)?;
+                let layer = crate::GgufMatMul::new(QuantMethodConfig::Gguf {
+                    q_weight: w.clone(),
+                    b: None,
+                })?;
+                for m in [1, 4, 6, 32] {
+                    let xs = q8_1_exact_input(m, k)?;
+                    let expected = xs.to_dtype(DType::F64)?.matmul(&w_ref.t()?)?;
+                    let got = layer
+                        .forward(&xs.to_device(&hip)?.unsqueeze(0)?)?
+                        .squeeze(0)?
+                        .to_device(&Device::Cpu)?
+                        .to_dtype(DType::F64)?;
+                    let err = (got - &expected)?.abs()?.max_all()?.to_scalar::<f64>()?;
+                    let scale = expected.abs()?.max_all()?.to_scalar::<f64>()?;
+                    // mmvq lands at ~5e-7. MMQ, which this test only watches, measured
+                    // 1.2-1.4e-3 on Q4_K (1e-6 elsewhere): it rounds the activation block
+                    // sums to f16.
+                    let bound = if m <= max_batch(dtype, arch) {
+                        1e-3
+                    } else {
+                        2e-3
+                    };
+                    assert!(
+                        err / scale <= bound,
+                        "{dtype:?} k={k} m={m}: max error {err} vs max |ref| {scale}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Long BF16 batches past the gfx110x hand-off run a BF16 dequant + GEMM instead of MMQ.
+    #[test]
+    fn hip_long_bf16_batches_match_f64_reference() -> Result<()> {
+        let hip = Device::new_hip(0)?;
+        let arch = crate::gguf::fast_mmq::device_arch(&hip)?;
+        for dtype in [GgmlDType::Q4K, GgmlDType::Q6K] {
+            let k = 3584;
+            let w = Arc::new(QTensor::quantize_onto(
+                &patterned((512, k), 11, 0.03)?,
+                dtype,
+                &hip,
+            )?);
+            let w_ref = w
+                .dequantize(&hip)?
+                .to_device(&Device::Cpu)?
+                .to_dtype(DType::F64)?;
+            let layer = crate::GgufMatMul::new(QuantMethodConfig::Gguf {
+                q_weight: w.clone(),
+                b: None,
+            })?;
+            let m = crate::gguf::fast_mmq::rdna3_bf16_dequant_rows(dtype, arch).unwrap_or(512) + 88;
+            let xs = patterned((m, k), 3, 0.5)?.to_dtype(DType::BF16)?;
+            let expected = xs.to_dtype(DType::F64)?.matmul(&w_ref.t()?)?;
+            let got = layer
+                .forward(&xs.to_device(&hip)?.unsqueeze(0)?)?
+                .squeeze(0)?
+                .to_device(&Device::Cpu)?
+                .to_dtype(DType::F64)?;
+            let err = (got - &expected)?.abs()?.max_all()?.to_scalar::<f64>()?;
+            let scale = expected.abs()?.max_all()?.to_scalar::<f64>()?;
+            // BF16 weights and a BF16 output measured 2-3e-3 here, MMQ 2.4-3.1e-3.
+            assert!(
+                err / scale <= 5e-3,
+                "{dtype:?} m={m}: max error {err} vs max |ref| {scale}"
+            );
         }
         Ok(())
     }

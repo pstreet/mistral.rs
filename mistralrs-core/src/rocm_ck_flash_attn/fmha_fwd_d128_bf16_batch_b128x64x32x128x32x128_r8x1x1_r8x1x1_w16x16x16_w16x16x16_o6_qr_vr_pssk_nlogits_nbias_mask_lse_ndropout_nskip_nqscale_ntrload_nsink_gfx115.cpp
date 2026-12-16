@@ -7,7 +7,7 @@
 
 #include <iostream>
 
-#if !defined(__HIP_DEVICE_COMPILE__) || (defined(__gfx115__))
+#if !defined(__HIP_DEVICE_COMPILE__) || (defined(__gfx11__) || defined(__gfx115__))
 
 using fmha_dtype = FmhaFwdBf16;
 
@@ -72,7 +72,7 @@ using trait = fmha_fwd_traits_<128, FmhaFwdBf16, false,128, 64, 32, 128, 32, 128
                         ck_tile::BlockFmhaPipelineEnum::QRKSVS, false, fmha_mask, ck_tile::BlockAttentionBiasEnum::NO_BIAS, true, false, ck_tile::BlockAttentionQuantScaleEnum::NO_SCALE, true, true, false, false, false, false, false>;
 
 template<>
-float fmha_fwd_<trait, ck_tile::gfx115_t>(const ck_tile::stream_config& s, fmha_fwd_args a)
+float fmha_fwd_<trait, MISTRALRS_CK_ARCH>(const ck_tile::stream_config& s, fmha_fwd_args a)
 {
     using k_ = fmha_kernel;
     if(s.log_level_ > 0)
@@ -80,7 +80,7 @@ float fmha_fwd_<trait, ck_tile::gfx115_t>(const ck_tile::stream_config& s, fmha_
     auto [kargs, grids] = fmha_fwd_create_kargs_and_grids<k_>(a);
     const dim3 blocks                      = k_::BlockSize();
     constexpr ck_tile::index_t kBlockPerCu = k_::kBlockPerCu;
-    return ck_tile::launch_kernel(s, ck_tile::make_kernel<kBlockPerCu, ck_tile::gfx115_t>(k_{}, grids, blocks, 0, kargs));
+    return ck_tile::launch_kernel(s, ck_tile::make_kernel<kBlockPerCu, MISTRALRS_CK_ARCH>(k_{}, grids, blocks, 0, kargs));
 }
 
-#endif // !defined(__HIP_DEVICE_COMPILE__) || (defined(__gfx115__))
+#endif // !defined(__HIP_DEVICE_COMPILE__) || (defined(__gfx11__) || defined(__gfx115__))

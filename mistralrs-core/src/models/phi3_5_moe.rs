@@ -275,6 +275,7 @@ impl MoeMlp {
         cfg: &Config,
         vb: ShardedVarBuilder,
         layer_device: Device,
+        layer_idx: usize,
         comm: &Arc<mistralrs_quant::Comm>,
         loading_isq: bool,
     ) -> Result<Self> {
@@ -288,8 +289,12 @@ impl MoeMlp {
 
         let moe_cfg = MoEExpertsConfig {
             num_experts,
-            expert_device: None,
-            expert_hot_slots: None,
+            expert_device: crate::moe::expert_device_for(
+                layer_idx,
+                cfg.num_hidden_layers,
+                &layer_device,
+            ),
+            expert_hot_bytes: None,
             // Sparsemixer routing is top-2 by construction.
             num_experts_per_tok: 2,
             hidden_size: cfg.hidden_size,
@@ -414,6 +419,7 @@ impl DecoderLayer {
                 .device_for(layer_idx, false)
                 .cloned()
                 .unwrap_or(real_device),
+            layer_idx,
             comm,
             loading_isq,
         )?;

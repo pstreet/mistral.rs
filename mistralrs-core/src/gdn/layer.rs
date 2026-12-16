@@ -11,7 +11,7 @@ use super::backend;
 use super::cache::GdnLayerCache;
 #[cfg(feature = "cuda")]
 use super::config::GdnVHeadLayout;
-use super::config::{GdnConfig, GdnDims};
+use super::config::{GdnConfig, GdnDims, GdnGateActivation};
 use super::norm::RmsNormGated;
 use super::packed::PackedGdnLayout;
 use super::projection::{GdnCoreProjection, GdnInputProjection, GdnProjection};
@@ -279,6 +279,7 @@ impl GatedDeltaNet {
             && pool.recurrent_dtype() == DType::F32
             && self.dims.head_k_dim == crate::cuda::gdn::GDN_DECODE_K_DIM
             && self.dims.head_v_dim == crate::cuda::gdn::GDN_DECODE_V_DIM
+            && self.norm.activation() == GdnGateActivation::Silu
             && self.norm.weight.dtype() == activation_dtype
             && self.norm.weight.device().same_device(pool.device())
     }
@@ -839,6 +840,7 @@ impl GatedDeltaNet {
             gate: &projected.z,
             weight: &self.norm.weight,
             eps: self.norm.eps(),
+            sigmoid_gate: self.norm.activation() == GdnGateActivation::Sigmoid,
             quantization: self.fp8_output_spec(&projected.z, batch_size, seq_len),
         });
         let pending_recurrence = cache.pending_transitions.as_ref().map(|pending| {
@@ -1351,6 +1353,48 @@ mod tests {
             "recurrent state",
             &packed_cache.recurrent_state,
             &reference_cache.recurrent_state,
+        )
+    }
+
+    #[test]
+    fn packed_checkpoint_projection_matches_the_split_one() -> candle_core::Result<()> {
+        let dims = packed_dims();
+        let split = packed_test_gdn()?.gdn;
+        let mut packed = packed_test_gdn()?.gdn;
+        // The same rows as the split weights of packed_test_gdn, one weight per GGUF tensor.
+        let whole = |parts: &[(usize, usize)]| -> candle_core::Result<_> {
+            let rows = parts
+                .iter()
+                .map(|&(rows, phase)| test_weight(rows, dims.hidden_size, phase))
+                .collect::<candle_core::Result<Vec<_>>>()?;
+            let weight: Arc<dyn QuantMethod> = Arc::new(UnquantLinear::new(
+                QuantMethodConfig::Unquantized(Linear::new(Tensor::cat(&rows, 0)?, None)),
+            )?);
+            Ok(crate::ops::MergedDenseProjection::whole(
+                weight,
+                parts.iter().map(|&(rows, _)| rows).collect(),
+            ))
+        };
+        packed.input_proj = GdnInputProjection::Packed {
+            qkv_z: whole(&[(dims.conv_dim, 0), (dims.value_dim, 2)])?,
+            b_a: whole(&[(dims.num_v_heads, 4), (dims.num_v_heads, 6)])?,
+        };
+        let x = Tensor::from_vec(
+            (0..2 * 3 * dims.hidden_size)
+                .map(|index| ((index % 5) as f32 - 2.0) * 0.1)
+                .collect::<Vec<_>>(),
+            (2, 3, dims.hidden_size),
+            &Device::Cpu,
+        )?;
+        let expected = split.project(&x, 2, 3)?;
+        let actual = packed.project(&x, 2, 3)?;
+        assert_tensor_close("z", &actual.z, &expected.z)?;
+        assert_tensor_close("b", &actual.b, &expected.b)?;
+        assert_tensor_close("a", &actual.a, &expected.a)?;
+        assert_tensor_close(
+            "conv input",
+            &actual.conv_input(&dims, 2, 3)?,
+            &expected.conv_input(&dims, 2, 3)?,
         )
     }
 

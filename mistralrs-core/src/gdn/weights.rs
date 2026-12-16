@@ -196,6 +196,28 @@ impl GdnWeights {
                     vb_la.pp("in_proj_ba"),
                 )?,
             },
+            GdnInputProjectionKind::Split
+                if split_lora_maps.is_none()
+                    && vb_la.contains_tensor("in_proj_qkv_z.weight")
+                    && vb_la.contains_tensor("in_proj_b_a.weight") =>
+            {
+                let packed = |name: &str, parts: Vec<usize>| -> Result<_> {
+                    Ok(crate::ops::MergedDenseProjection::whole(
+                        ReplicatedLayer::new(
+                            dims.hidden_size,
+                            parts.iter().sum(),
+                            cfg.quantization_config(),
+                            false,
+                            vb_la.pp(name),
+                        )?,
+                        parts,
+                    ))
+                };
+                GdnInputProjection::Packed {
+                    qkv_z: packed("in_proj_qkv_z", vec![dims.conv_dim, dims.value_dim])?,
+                    b_a: packed("in_proj_b_a", vec![dims.num_v_heads, dims.num_v_heads])?,
+                }
+            }
             GdnInputProjectionKind::Split => {
                 let qkv_spec = replicated_output_lora_spec(
                     dims.hidden_size,
@@ -350,6 +372,7 @@ impl GdnWeights {
         let norm = RmsNormGated::new(
             dims.head_v_dim,
             cfg.rms_norm_eps(),
+            cfg.output_gate_activation(),
             vb_la.pp("norm"),
             isq_target_device.as_ref(),
         )?;

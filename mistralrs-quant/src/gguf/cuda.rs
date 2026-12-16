@@ -53,9 +53,11 @@ const MOE_OUTPUT_F32: i32 = 0;
 const MOE_OUTPUT_F16: i32 = 1;
 const MOE_OUTPUT_BF16: i32 = 2;
 
+// Captured CUDA graphs keep the pointers they saw, so a superseded workspace is retired, never freed
 struct DispatchWorkspaceSlot {
     slice: CudaSlice<u32>,
     cap: usize,
+    retired: Vec<CudaSlice<u32>>,
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -77,11 +79,13 @@ static MOE_DISPATCH_WORKSPACE: OnceLock<DispatchWsMap> = OnceLock::new();
 struct U8WorkspaceSlot {
     slice: CudaSlice<u8>,
     cap: usize,
+    retired: Vec<CudaSlice<u8>>,
 }
 
 struct F32WorkspaceSlot {
     slice: CudaSlice<f32>,
     cap: usize,
+    retired: Vec<CudaSlice<f32>>,
 }
 
 type U8WsMap = Mutex<HashMap<WorkspaceKey, &'static Mutex<U8WorkspaceSlot>>>;
@@ -101,7 +105,7 @@ fn dispatch_workspace_ensure(
     dev: &CudaDevice,
     len: usize,
 ) -> Result<(u64, std::sync::MutexGuard<'static, DispatchWorkspaceSlot>)> {
-    let len = len.max(1);
+    let len = len.max(1).next_power_of_two();
     let map = MOE_DISPATCH_WORKSPACE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = workspace_key(dev);
     let device_mtx: &'static Mutex<DispatchWorkspaceSlot> = {
@@ -113,6 +117,7 @@ fn dispatch_workspace_ensure(
                 let leaked = Box::leak(Box::new(Mutex::new(DispatchWorkspaceSlot {
                     slice,
                     cap: len,
+                    retired: Vec::new(),
                 })));
                 guard.insert(key, leaked);
                 leaked
@@ -121,7 +126,8 @@ fn dispatch_workspace_ensure(
     };
     let mut slot = device_mtx.lock().unwrap();
     if slot.cap < len {
-        slot.slice = unsafe { dev.alloc::<u32>(len)? };
+        let old = std::mem::replace(&mut slot.slice, unsafe { dev.alloc::<u32>(len)? });
+        slot.retired.push(old);
         slot.cap = len;
     }
     let ptr = slot.slice.device_ptr(slot.slice.stream()).0;
@@ -133,7 +139,7 @@ fn u8_workspace_ensure(
     dev: &CudaDevice,
     len: usize,
 ) -> Result<std::sync::MutexGuard<'static, U8WorkspaceSlot>> {
-    let len = len.max(1);
+    let len = len.max(1).next_power_of_two();
     let map = ws.get_or_init(|| Mutex::new(HashMap::new()));
     let key = workspace_key(dev);
     let device_mtx: &'static Mutex<U8WorkspaceSlot> = {
@@ -142,7 +148,11 @@ fn u8_workspace_ensure(
             Some(mtx) => mtx,
             None => {
                 let slice = unsafe { dev.alloc::<u8>(len)? };
-                let leaked = Box::leak(Box::new(Mutex::new(U8WorkspaceSlot { slice, cap: len })));
+                let leaked = Box::leak(Box::new(Mutex::new(U8WorkspaceSlot {
+                    slice,
+                    cap: len,
+                    retired: Vec::new(),
+                })));
                 guard.insert(key, leaked);
                 leaked
             }
@@ -150,7 +160,8 @@ fn u8_workspace_ensure(
     };
     let mut slot = device_mtx.lock().unwrap();
     if slot.cap < len {
-        slot.slice = unsafe { dev.alloc::<u8>(len)? };
+        let old = std::mem::replace(&mut slot.slice, unsafe { dev.alloc::<u8>(len)? });
+        slot.retired.push(old);
         slot.cap = len;
     }
     Ok(slot)
@@ -161,7 +172,7 @@ fn f32_workspace_ensure(
     dev: &CudaDevice,
     len: usize,
 ) -> Result<std::sync::MutexGuard<'static, F32WorkspaceSlot>> {
-    let len = len.max(1);
+    let len = len.max(1).next_power_of_two();
     let map = ws.get_or_init(|| Mutex::new(HashMap::new()));
     let key = workspace_key(dev);
     let device_mtx: &'static Mutex<F32WorkspaceSlot> = {
@@ -170,7 +181,11 @@ fn f32_workspace_ensure(
             Some(mtx) => mtx,
             None => {
                 let slice = unsafe { dev.alloc::<f32>(len)? };
-                let leaked = Box::leak(Box::new(Mutex::new(F32WorkspaceSlot { slice, cap: len })));
+                let leaked = Box::leak(Box::new(Mutex::new(F32WorkspaceSlot {
+                    slice,
+                    cap: len,
+                    retired: Vec::new(),
+                })));
                 guard.insert(key, leaked);
                 leaked
             }
@@ -178,7 +193,8 @@ fn f32_workspace_ensure(
     };
     let mut slot = device_mtx.lock().unwrap();
     if slot.cap < len {
-        slot.slice = unsafe { dev.alloc::<f32>(len)? };
+        let old = std::mem::replace(&mut slot.slice, unsafe { dev.alloc::<f32>(len)? });
+        slot.retired.push(old);
         slot.cap = len;
     }
     Ok(slot)
@@ -206,6 +222,10 @@ fn indexed_moe_weight_dtype(dtype: GgmlDType) -> bool {
             | GgmlDType::Q4K
             | GgmlDType::Q5K
             | GgmlDType::Q6K
+            | GgmlDType::IQ3XXS
+            | GgmlDType::IQ3S
+            | GgmlDType::IQ4NL
+            | GgmlDType::IQ4XS
     )
 }
 
@@ -487,6 +507,66 @@ fn indexed_moe_forward_fused_q8_1_input(
             }
             GgmlDType::Q6K => {
                 ffi::launch_indexed_moe_forward_q6k_q8_1(
+                    weights_ptr,
+                    inputs_ptr as *const std::ffi::c_void,
+                    indices_ptr as *const u32,
+                    outputs_ptr as *mut f32,
+                    n_i32,
+                    k_i32,
+                    batch_i32,
+                    topk_i32,
+                    k_padded_i32,
+                    input_dim1_i32,
+                    stream,
+                );
+            }
+            GgmlDType::IQ3XXS => {
+                ffi::launch_indexed_moe_forward_iq3_xxs_q8_1(
+                    weights_ptr,
+                    inputs_ptr as *const std::ffi::c_void,
+                    indices_ptr as *const u32,
+                    outputs_ptr as *mut f32,
+                    n_i32,
+                    k_i32,
+                    batch_i32,
+                    topk_i32,
+                    k_padded_i32,
+                    input_dim1_i32,
+                    stream,
+                );
+            }
+            GgmlDType::IQ3S => {
+                ffi::launch_indexed_moe_forward_iq3_s_q8_1(
+                    weights_ptr,
+                    inputs_ptr as *const std::ffi::c_void,
+                    indices_ptr as *const u32,
+                    outputs_ptr as *mut f32,
+                    n_i32,
+                    k_i32,
+                    batch_i32,
+                    topk_i32,
+                    k_padded_i32,
+                    input_dim1_i32,
+                    stream,
+                );
+            }
+            GgmlDType::IQ4NL => {
+                ffi::launch_indexed_moe_forward_iq4_nl_q8_1(
+                    weights_ptr,
+                    inputs_ptr as *const std::ffi::c_void,
+                    indices_ptr as *const u32,
+                    outputs_ptr as *mut f32,
+                    n_i32,
+                    k_i32,
+                    batch_i32,
+                    topk_i32,
+                    k_padded_i32,
+                    input_dim1_i32,
+                    stream,
+                );
+            }
+            GgmlDType::IQ4XS => {
+                ffi::launch_indexed_moe_forward_iq4_xs_q8_1(
                     weights_ptr,
                     inputs_ptr as *const std::ffi::c_void,
                     indices_ptr as *const u32,
@@ -1140,6 +1220,10 @@ fn lora_gate_up_launcher(dtype: GgmlDType) -> Option<GateUpPairFn> {
         GgmlDType::Q4K => Some(ffi::launch_moe_gemv_gate_up_pair_q4k_q8_1),
         GgmlDType::Q5K => Some(ffi::launch_moe_gemv_gate_up_pair_q5k_q8_1),
         GgmlDType::Q6K => Some(ffi::launch_moe_gemv_gate_up_pair_q6k_q8_1),
+        GgmlDType::IQ3XXS => Some(ffi::launch_moe_gemv_gate_up_pair_iq3_xxs_q8_1),
+        GgmlDType::IQ3S => Some(ffi::launch_moe_gemv_gate_up_pair_iq3_s_q8_1),
+        GgmlDType::IQ4NL => Some(ffi::launch_moe_gemv_gate_up_pair_iq4_nl_q8_1),
+        GgmlDType::IQ4XS => Some(ffi::launch_moe_gemv_gate_up_pair_iq4_xs_q8_1),
         _ => None,
     }
 }
@@ -1157,6 +1241,10 @@ fn lora_down_launcher(dtype: GgmlDType) -> Option<LoraDownFn> {
         GgmlDType::Q4K => Some(ffi::launch_moe_gemv_lora_down_q4k_q8_1),
         GgmlDType::Q5K => Some(ffi::launch_moe_gemv_lora_down_q5k_q8_1),
         GgmlDType::Q6K => Some(ffi::launch_moe_gemv_lora_down_q6k_q8_1),
+        GgmlDType::IQ3XXS => Some(ffi::launch_moe_gemv_lora_down_iq3_xxs_q8_1),
+        GgmlDType::IQ3S => Some(ffi::launch_moe_gemv_lora_down_iq3_s_q8_1),
+        GgmlDType::IQ4NL => Some(ffi::launch_moe_gemv_lora_down_iq4_nl_q8_1),
+        GgmlDType::IQ4XS => Some(ffi::launch_moe_gemv_lora_down_iq4_xs_q8_1),
         _ => None,
     }
 }
@@ -1574,6 +1662,10 @@ pub unsafe fn indexed_moe_fused_decode(
             GgmlDType::Q4K => ffi::launch_moe_gemv_fused_gate_up_q4k_q8_1,
             GgmlDType::Q5K => ffi::launch_moe_gemv_fused_gate_up_q5k_q8_1,
             GgmlDType::Q6K => ffi::launch_moe_gemv_fused_gate_up_q6k_q8_1,
+            GgmlDType::IQ3XXS => ffi::launch_moe_gemv_fused_gate_up_iq3_xxs_q8_1,
+            GgmlDType::IQ3S => ffi::launch_moe_gemv_fused_gate_up_iq3_s_q8_1,
+            GgmlDType::IQ4NL => ffi::launch_moe_gemv_fused_gate_up_iq4_nl_q8_1,
+            GgmlDType::IQ4XS => ffi::launch_moe_gemv_fused_gate_up_iq4_xs_q8_1,
             _ => candle_core::bail!("unsupported dtype for fused MoE decode: {gate_up_dtype:?}"),
         };
 
@@ -1642,6 +1734,10 @@ pub unsafe fn indexed_moe_fused_decode(
             GgmlDType::Q4K => ffi::launch_moe_gemv_down_aggregate_q4k_q8_1,
             GgmlDType::Q5K => ffi::launch_moe_gemv_down_aggregate_w4_q5k_q8_1,
             GgmlDType::Q6K => ffi::launch_moe_gemv_down_aggregate_q6k_q8_1,
+            GgmlDType::IQ3XXS => ffi::launch_moe_gemv_down_aggregate_iq3_xxs_q8_1,
+            GgmlDType::IQ3S => ffi::launch_moe_gemv_down_aggregate_iq3_s_q8_1,
+            GgmlDType::IQ4NL => ffi::launch_moe_gemv_down_aggregate_iq4_nl_q8_1,
+            GgmlDType::IQ4XS => ffi::launch_moe_gemv_down_aggregate_iq4_xs_q8_1,
             _ => candle_core::bail!("unsupported dtype for fused MoE decode: {down_dtype:?}"),
         };
 

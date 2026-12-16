@@ -5,8 +5,9 @@
 #include "ck_tile/host/stream_config.hpp"
 #include "ck_tile/ops/fmha_fwd.hpp"
 
-// Forward declarations of our explicit template instantiations (gfx1151).
-// Each .cpp file defines fmha_fwd_<specific_trait, ck_tile::gfx115_t>(stream_config, args).
+// Forward declarations of our explicit template instantiations (gfx11 family;
+// build.rs defines MISTRALRS_CK_ARCH, the tag only names the symbols).
+// Each .cpp file defines fmha_fwd_<specific_trait, MISTRALRS_CK_ARCH>(stream_config, args).
 
 // hdim=128, tile 64x64
 extern template float fmha_fwd_<
@@ -16,7 +17,7 @@ extern template float fmha_fwd_<
         ck_tile::BlockAttentionBiasEnum::NO_BIAS,
         true, false, ck_tile::BlockAttentionQuantScaleEnum::NO_SCALE,
         true, true, false, false, false, false, false>,
-    ck_tile::gfx115_t>(const ck_tile::stream_config&, fmha_fwd_args);
+    MISTRALRS_CK_ARCH>(const ck_tile::stream_config&, fmha_fwd_args);
 
 extern template float fmha_fwd_<
     fmha_fwd_traits_<128, FmhaFwdBf16, false, 64, 64, 32, 128, 32, 128, true,
@@ -25,7 +26,7 @@ extern template float fmha_fwd_<
         ck_tile::BlockAttentionBiasEnum::NO_BIAS,
         true, false, ck_tile::BlockAttentionQuantScaleEnum::NO_SCALE,
         true, true, false, false, false, false, false>,
-    ck_tile::gfx115_t>(const ck_tile::stream_config&, fmha_fwd_args);
+    MISTRALRS_CK_ARCH>(const ck_tile::stream_config&, fmha_fwd_args);
 
 // hdim=128, tile 128x64
 extern template float fmha_fwd_<
@@ -35,7 +36,7 @@ extern template float fmha_fwd_<
         ck_tile::BlockAttentionBiasEnum::NO_BIAS,
         true, false, ck_tile::BlockAttentionQuantScaleEnum::NO_SCALE,
         true, true, false, false, false, false, false>,
-    ck_tile::gfx115_t>(const ck_tile::stream_config&, fmha_fwd_args);
+    MISTRALRS_CK_ARCH>(const ck_tile::stream_config&, fmha_fwd_args);
 
 extern template float fmha_fwd_<
     fmha_fwd_traits_<128, FmhaFwdBf16, false, 128, 64, 32, 128, 32, 128, true,
@@ -44,7 +45,7 @@ extern template float fmha_fwd_<
         ck_tile::BlockAttentionBiasEnum::NO_BIAS,
         true, false, ck_tile::BlockAttentionQuantScaleEnum::NO_SCALE,
         true, true, false, false, false, false, false>,
-    ck_tile::gfx115_t>(const ck_tile::stream_config&, fmha_fwd_args);
+    MISTRALRS_CK_ARCH>(const ck_tile::stream_config&, fmha_fwd_args);
 
 // hdim=256, tile 128x64
 extern template float fmha_fwd_<
@@ -54,7 +55,7 @@ extern template float fmha_fwd_<
         ck_tile::BlockAttentionBiasEnum::NO_BIAS,
         true, false, ck_tile::BlockAttentionQuantScaleEnum::NO_SCALE,
         true, true, false, false, false, false, false>,
-    ck_tile::gfx115_t>(const ck_tile::stream_config&, fmha_fwd_args);
+    MISTRALRS_CK_ARCH>(const ck_tile::stream_config&, fmha_fwd_args);
 
 extern template float fmha_fwd_<
     fmha_fwd_traits_<256, FmhaFwdBf16, false, 128, 64, 32, 256, 32, 256, true,
@@ -63,13 +64,13 @@ extern template float fmha_fwd_<
         ck_tile::BlockAttentionBiasEnum::NO_BIAS,
         true, false, ck_tile::BlockAttentionQuantScaleEnum::NO_SCALE,
         true, true, false, false, false, false, false>,
-    ck_tile::gfx115_t>(const ck_tile::stream_config&, fmha_fwd_args);
+    MISTRALRS_CK_ARCH>(const ck_tile::stream_config&, fmha_fwd_args);
 
 // Type alias for readability.
 using no_mask_t = ck_tile::SimplifiedGenericAttentionMask<false>;
 using mask_t    = ck_tile::SimplifiedGenericAttentionMask<true>;
 
-template <ck_tile::index_t HDim, typename MaskType>
+template <ck_tile::index_t HDim, typename MaskType, bool kHasLogitsSoftCap>
 static float dispatch_bf16_batch(
     const ck_tile::stream_config& s,
     fmha_fwd_args a)
@@ -86,7 +87,7 @@ static float dispatch_bf16_batch(
         M0, N0, K0, N1, K1, K0BL,
         true,  // kIsVLayoutRowMajor
         ck_tile::BlockFmhaPipelineEnum::QRKSVS,
-        true,   // kHasLogitsSoftCap
+        kHasLogitsSoftCap,
         MaskType,
         ck_tile::BlockAttentionBiasEnum::NO_BIAS,
         true,   // kStoreLse
@@ -95,7 +96,19 @@ static float dispatch_bf16_batch(
         true, true,   // kPadS, kPadSK
         false, false, false, false>;  // kPadD, kPadDv, kUseTrLoad, kSkipMinSeqlenQ, kHasSink
 
-    return fmha_fwd_<trait, ck_tile::gfx115_t>(s, a);
+    return fmha_fwd_<trait, MISTRALRS_CK_ARCH>(s, a);
+}
+
+// A cap of 0 selects the instances without a logits soft cap: the capped ones
+// would bend every score through tanh.
+template <ck_tile::index_t HDim>
+static float dispatch_bf16(const ck_tile::stream_config& s, fmha_fwd_args a, bool masked, bool capped)
+{
+    if (masked)
+        return capped ? dispatch_bf16_batch<HDim, mask_t, true>(s, a)
+                      : dispatch_bf16_batch<HDim, mask_t, false>(s, a);
+    return capped ? dispatch_bf16_batch<HDim, no_mask_t, true>(s, a)
+                  : dispatch_bf16_batch<HDim, no_mask_t, false>(s, a);
 }
 
 extern "C" float ck_flash_attn_fwd(
@@ -215,15 +228,9 @@ extern "C" float ck_flash_attn_fwd(
     s.time_kernel_ = false;
 
     if (hdim_q == 256 && hdim_v == 256) {
-        if (mask_type != 0)
-            return dispatch_bf16_batch<256, mask_t>(s, a);
-        else
-            return dispatch_bf16_batch<256, no_mask_t>(s, a);
+        return dispatch_bf16<256>(s, a, mask_type != 0, logits_soft_cap > 0.0f);
     } else if (hdim_q == 128 && hdim_v == 128) {
-        if (mask_type != 0)
-            return dispatch_bf16_batch<128, mask_t>(s, a);
-        else
-            return dispatch_bf16_batch<128, no_mask_t>(s, a);
+        return dispatch_bf16<128>(s, a, mask_type != 0, logits_soft_cap > 0.0f);
     }
 
     fprintf(stderr, "ck_flash_attn_fwd: unsupported hdim_q=%d hdim_v=%d\n", hdim_q, hdim_v);

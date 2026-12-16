@@ -189,6 +189,10 @@ fn indexed_moe_weight_dtype(dtype: GgmlDType) -> bool {
             | GgmlDType::Q4K
             | GgmlDType::Q5K
             | GgmlDType::Q6K
+            | GgmlDType::IQ3XXS
+            | GgmlDType::IQ3S
+            | GgmlDType::IQ4NL
+            | GgmlDType::IQ4XS
     )
 }
 
@@ -422,6 +426,10 @@ fn indexed_moe_forward_fused_q8_1_input(
             GgmlDType::Q4K => launch!(launch_indexed_moe_forward_q4k_q8_1),
             GgmlDType::Q5K => launch!(launch_indexed_moe_forward_q5k_q8_1),
             GgmlDType::Q6K => launch!(launch_indexed_moe_forward_q6k_q8_1),
+            GgmlDType::IQ3XXS => launch!(launch_indexed_moe_forward_iq3_xxs_q8_1),
+            GgmlDType::IQ3S => launch!(launch_indexed_moe_forward_iq3_s_q8_1),
+            GgmlDType::IQ4NL => launch!(launch_indexed_moe_forward_iq4_nl_q8_1),
+            GgmlDType::IQ4XS => launch!(launch_indexed_moe_forward_iq4_xs_q8_1),
             _ => candle_core::bail!("unsupported dtype for indexed_moe_forward {w_dtype:?}"),
         }
     }
@@ -633,6 +641,10 @@ pub unsafe fn indexed_moe_fused_decode_hip(
             GgmlDType::Q4K => launch_gate_up!(launch_moe_gemv_fused_gate_up_q4k_q8_1),
             GgmlDType::Q5K => launch_gate_up!(launch_moe_gemv_fused_gate_up_q5k_q8_1),
             GgmlDType::Q6K => launch_gate_up!(launch_moe_gemv_fused_gate_up_q6k_q8_1),
+            GgmlDType::IQ3XXS => launch_gate_up!(launch_moe_gemv_fused_gate_up_iq3_xxs_q8_1),
+            GgmlDType::IQ3S => launch_gate_up!(launch_moe_gemv_fused_gate_up_iq3_s_q8_1),
+            GgmlDType::IQ4NL => launch_gate_up!(launch_moe_gemv_fused_gate_up_iq4_nl_q8_1),
+            GgmlDType::IQ4XS => launch_gate_up!(launch_moe_gemv_fused_gate_up_iq4_xs_q8_1),
             _ => candle_core::bail!("unsupported dtype for fused MoE decode: {gate_up_dtype:?}"),
         }
     }
@@ -703,6 +715,10 @@ pub unsafe fn indexed_moe_fused_decode_hip(
             GgmlDType::Q4K => launch_down!(launch_moe_gemv_down_aggregate_q4k_q8_1),
             GgmlDType::Q5K => launch_down!(launch_moe_gemv_down_aggregate_w4_q5k_q8_1),
             GgmlDType::Q6K => launch_down!(launch_moe_gemv_down_aggregate_q6k_q8_1),
+            GgmlDType::IQ3XXS => launch_down!(launch_moe_gemv_down_aggregate_iq3_xxs_q8_1),
+            GgmlDType::IQ3S => launch_down!(launch_moe_gemv_down_aggregate_iq3_s_q8_1),
+            GgmlDType::IQ4NL => launch_down!(launch_moe_gemv_down_aggregate_iq4_nl_q8_1),
+            GgmlDType::IQ4XS => launch_down!(launch_moe_gemv_down_aggregate_iq4_xs_q8_1),
             _ => candle_core::bail!("unsupported dtype for fused MoE decode: {down_dtype:?}"),
         }
     }
@@ -823,7 +839,8 @@ pub fn grouped_moe_gemm_prequantized_hip(
     if k != k_w {
         candle_core::bail!("grouped MoE GEMM K mismatch");
     }
-    if !indexed_moe_weight_dtype(dtype) {
+    // moe_grouped.cu has no i-quant tile loaders.
+    if !indexed_moe_weight_dtype(dtype) || dtype.is_iq() {
         candle_core::bail!("unsupported dtype for grouped MoE GEMM: {dtype:?}");
     }
 
@@ -1319,6 +1336,10 @@ fn lora_gate_up_launcher_hip(dtype: GgmlDType) -> Option<GateUpPairHipFn> {
         GgmlDType::Q4K => Some(ffi::launch_moe_gemv_gate_up_pair_q4k_q8_1),
         GgmlDType::Q5K => Some(ffi::launch_moe_gemv_gate_up_pair_q5k_q8_1),
         GgmlDType::Q6K => Some(ffi::launch_moe_gemv_gate_up_pair_q6k_q8_1),
+        GgmlDType::IQ3XXS => Some(ffi::launch_moe_gemv_gate_up_pair_iq3_xxs_q8_1),
+        GgmlDType::IQ3S => Some(ffi::launch_moe_gemv_gate_up_pair_iq3_s_q8_1),
+        GgmlDType::IQ4NL => Some(ffi::launch_moe_gemv_gate_up_pair_iq4_nl_q8_1),
+        GgmlDType::IQ4XS => Some(ffi::launch_moe_gemv_gate_up_pair_iq4_xs_q8_1),
         _ => None,
     }
 }
@@ -1336,6 +1357,10 @@ fn lora_down_launcher_hip(dtype: GgmlDType) -> Option<LoraDownHipFn> {
         GgmlDType::Q4K => Some(ffi::launch_moe_gemv_lora_down_q4k_q8_1),
         GgmlDType::Q5K => Some(ffi::launch_moe_gemv_lora_down_q5k_q8_1),
         GgmlDType::Q6K => Some(ffi::launch_moe_gemv_lora_down_q6k_q8_1),
+        GgmlDType::IQ3XXS => Some(ffi::launch_moe_gemv_lora_down_iq3_xxs_q8_1),
+        GgmlDType::IQ3S => Some(ffi::launch_moe_gemv_lora_down_iq3_s_q8_1),
+        GgmlDType::IQ4NL => Some(ffi::launch_moe_gemv_lora_down_iq4_nl_q8_1),
+        GgmlDType::IQ4XS => Some(ffi::launch_moe_gemv_lora_down_iq4_xs_q8_1),
         _ => None,
     }
 }

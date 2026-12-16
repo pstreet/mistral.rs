@@ -6,6 +6,8 @@ pub(crate) mod cuda_graph;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) mod graph_role;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(crate) mod graph_segments;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 #[doc(hidden)]
 pub use cuda_graph::CudaDecodeGraphLaunch;
 mod diffusion;
@@ -80,8 +82,8 @@ pub use loaders::{
     Phi3Loader, Phi3VLoader, Phi3_5MoELoader, Phi4MMLoader, PrettyName, QuantizationKind,
     Qwen2Loader, Qwen2VLLoader, Qwen2_5VLLoader, Qwen3EmbeddingLoader, Qwen3Loader, Qwen3MoELoader,
     Qwen3NextLoader, Qwen3VLLoader, Qwen3VLMoELoader, Qwen3_5Loader, Qwen3_5MoeLoader,
-    Qwen3_5TextLoader, SmolLm3Loader, Starcoder2Loader, TokenSource, VLlama4Loader, VLlamaLoader,
-    VoxtralLoader,
+    Qwen3_5TextLoader, Qwen4ExpLoader, SmolLm3Loader, Starcoder2Loader, TokenSource, VLlama4Loader,
+    VLlamaLoader, VoxtralLoader,
 };
 pub use reranker::{RerankerLoader, RerankerLoaderBuilder, RerankerSpecificConfig};
 #[allow(clippy::too_many_arguments)]

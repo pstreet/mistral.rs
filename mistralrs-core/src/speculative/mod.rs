@@ -1,10 +1,15 @@
+pub mod autotuner;
+pub(crate) mod builtin_mtp;
 pub mod cache;
 pub mod config;
 pub mod dflash;
 pub mod driver;
+pub(crate) mod gdn_transitions;
+pub(crate) mod hybrid_state;
 pub mod logging;
 pub(crate) mod paged_rows;
 pub mod policy;
+pub mod prompt_lookup;
 pub mod proposer;
 pub(crate) mod staging;
 pub mod target;
@@ -22,6 +27,7 @@ pub use logging::{SpeculativeAttachInfo, SpeculativeAttachKind};
 pub use policy::{
     MtpAcceptanceTracker, SpeculativeBatchObservation, SpeculativeBatchPlan, SpeculativeGraphPlan,
 };
+pub use prompt_lookup::{PromptLookupConfig, PromptLookupGraphState};
 pub(crate) use proposer::SpeculativeTapRouting;
 pub use proposer::{
     SparseSpeculativeProbs, SpeculativeCommitRow, SpeculativeKvCache, SpeculativePrefillCtx,

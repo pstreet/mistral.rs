@@ -68,11 +68,34 @@ pub fn supports(dtype: GgmlDType) -> bool {
             | GgmlDType::Q4K
             | GgmlDType::Q5K
             | GgmlDType::Q6K
+            | GgmlDType::IQ3XXS
+            | GgmlDType::IQ3S
+            | GgmlDType::IQ4NL
+            | GgmlDType::IQ4XS
     )
+}
+
+/// Largest batch MMQ keeps for `dtype` on RDNA3 discrete GPUs (gfx110x) before a BF16 dequant
+/// plus hipBLAS GEMM (WMMA) takes over. Dequantizing writes the whole weight, so it only pays
+/// off on long batches. gfx1102, 7B shapes, M = 2048: Q4_K 16.9 -> 14.8 ms (3584x18944),
+/// 35.4 -> 27.0 ms (37888x3584), but MMQ still wins at M = 512; Q6_K wins from M = 512
+/// (49.9 -> 27.9 ms at 2048). Q8_0 is even at 2048 and stays on MMQ.
+pub fn rdna3_bf16_dequant_rows(dtype: GgmlDType, arch: GpuArch) -> Option<usize> {
+    if !matches!(arch, GpuArch::Rocm { gfx: (11, 0, _) }) {
+        return None;
+    }
+    match dtype {
+        GgmlDType::Q4K => Some(512),
+        GgmlDType::Q2K | GgmlDType::Q6K => Some(256),
+        _ => None,
+    }
 }
 
 // Mirror of fast_mmq::dequant_handoff_rows - keep in sync.
 pub fn dequant_handoff_rows(dtype: GgmlDType, arch: GpuArch) -> Option<usize> {
+    if let Some(rows) = rdna3_bf16_dequant_rows(dtype, arch) {
+        return Some(rows);
+    }
     if matches!(arch, GpuArch::Rocm { gfx: (11, _, _) })
         && matches!(dtype, GgmlDType::Q2K | GgmlDType::Q6K)
     {
@@ -111,10 +134,20 @@ pub fn device_arch(device: &Device) -> Result<GpuArch> {
 /// qk (block quantization size) per dtype.
 fn qk_for(dtype: GgmlDType) -> usize {
     match dtype {
-        GgmlDType::Q4_0 | GgmlDType::Q4_1 | GgmlDType::Q5_0 | GgmlDType::Q5_1 | GgmlDType::Q8_0 => {
-            32
-        }
-        GgmlDType::Q2K | GgmlDType::Q3K | GgmlDType::Q4K | GgmlDType::Q5K | GgmlDType::Q6K => 256,
+        GgmlDType::Q4_0
+        | GgmlDType::Q4_1
+        | GgmlDType::Q5_0
+        | GgmlDType::Q5_1
+        | GgmlDType::Q8_0
+        | GgmlDType::IQ4NL => 32,
+        GgmlDType::Q2K
+        | GgmlDType::Q3K
+        | GgmlDType::Q4K
+        | GgmlDType::Q5K
+        | GgmlDType::Q6K
+        | GgmlDType::IQ3XXS
+        | GgmlDType::IQ3S
+        | GgmlDType::IQ4XS => 256,
         _ => unreachable!(),
     }
 }
@@ -136,7 +169,11 @@ fn ds_layout_for(dtype: GgmlDType) -> DsLayout {
         GgmlDType::Q2K => DsLayout::D2S6,
         GgmlDType::Q3K => DsLayout::D4,
         GgmlDType::Q4K | GgmlDType::Q5K => DsLayout::DS4,
-        GgmlDType::Q6K => DsLayout::D4,
+        GgmlDType::Q6K
+        | GgmlDType::IQ3XXS
+        | GgmlDType::IQ3S
+        | GgmlDType::IQ4NL
+        | GgmlDType::IQ4XS => DsLayout::D4,
         _ => unreachable!(),
     }
 }
@@ -238,6 +275,10 @@ fn mmq_launcher(dtype: GgmlDType) -> Option<MmqLauncher> {
         GgmlDType::Q4K => ffi::launch_mmq_gguf_q4_k,
         GgmlDType::Q5K => ffi::launch_mmq_gguf_q5_k,
         GgmlDType::Q6K => ffi::launch_mmq_gguf_q6_k,
+        GgmlDType::IQ3XXS => ffi::launch_mmq_gguf_iq3_xxs,
+        GgmlDType::IQ3S => ffi::launch_mmq_gguf_iq3_s,
+        GgmlDType::IQ4NL => ffi::launch_mmq_gguf_iq4_nl,
+        GgmlDType::IQ4XS => ffi::launch_mmq_gguf_iq4_xs,
         _ => return None,
     };
     Some(f)
@@ -276,6 +317,10 @@ fn mmq_moe_launcher(dtype: GgmlDType) -> Option<MmqMoeLauncher> {
         GgmlDType::Q4K => ffi::launch_mmq_gguf_q4_k_moe,
         GgmlDType::Q5K => ffi::launch_mmq_gguf_q5_k_moe,
         GgmlDType::Q6K => ffi::launch_mmq_gguf_q6_k_moe,
+        GgmlDType::IQ3XXS => ffi::launch_mmq_gguf_iq3_xxs_moe,
+        GgmlDType::IQ3S => ffi::launch_mmq_gguf_iq3_s_moe,
+        GgmlDType::IQ4NL => ffi::launch_mmq_gguf_iq4_nl_moe,
+        GgmlDType::IQ4XS => ffi::launch_mmq_gguf_iq4_xs_moe,
         _ => return None,
     };
     Some(f)
