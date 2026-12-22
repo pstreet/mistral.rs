@@ -918,6 +918,12 @@ impl ParsedShard {
         }
 
         let header_end = reader.position();
+        // `gguf-split --merge` leaves `split.count = 0` in the single file it writes.
+        if matches!(metadata_usize(&metadata, SPLIT_COUNT), Ok(Some(0))) {
+            for key in [SPLIT_NO, SPLIT_COUNT, SPLIT_TENSORS_COUNT] {
+                metadata.remove(key);
+            }
+        }
         Ok(Self {
             path,
             storage,
@@ -1862,6 +1868,30 @@ mod tests {
                 .to_string()?,
             "qwen3"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn opens_a_merged_file_whose_split_count_is_zero() -> Result<()> {
+        let merged = write_test_gguf(
+            &[
+                ("general.architecture", Value::String("qwen2".to_string())),
+                (GENERAL_ALIGNMENT, Value::U32(DEFAULT_ALIGNMENT as u32)),
+                (SPLIT_NO, Value::U16(0)),
+                (SPLIT_COUNT, Value::U16(0)),
+                (SPLIT_TENSORS_COUNT, Value::I32(1)),
+            ],
+            &[TestTensor {
+                name: "first.weight",
+                shape: vec![8],
+                dtype: 0,
+                data: vec![0; 32],
+                offset: None,
+            }],
+            DEFAULT_ALIGNMENT,
+        );
+        let archive = GgufArchive::open([merged.path()])?;
+        assert!(archive.contains_tensor("first.weight"));
         Ok(())
     }
 
