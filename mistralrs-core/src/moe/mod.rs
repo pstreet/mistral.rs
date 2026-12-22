@@ -1,7 +1,22 @@
+mod cpu_moe;
 mod experts;
 
 use mistralrs_quant::Shard;
 
+pub(crate) use cpu_moe::{
+    auto_allowed as cpu_moe_auto_allowed, expert_device_for, expert_hot_slots,
+    min_layers_to_fit as min_cpu_moe_layers_to_fit, offloaded_bytes as cpu_moe_offloaded_bytes,
+    placed as cpu_moe_placed,
+};
+pub use cpu_moe::{
+    cpu_moe_layers, set_cpu_moe_layers, set_expert_hot_cache_bytes,
+    ALL_LAYERS as CPU_MOE_ALL_LAYERS,
+};
+
+#[cfg(feature = "cuda")]
+pub(crate) use experts::GROUPED_PREFILL_MIN_TOKENS;
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
+pub(crate) use experts::HOT_FORWARDS as HOT_EXPERT_FORWARDS;
 pub(crate) use experts::{expert_stack_available, rebuild_expert_projection};
 pub use experts::{prelog_moe_backend, ExpertProj, ExpertProjNames, MoEExperts, MoEExpertsConfig};
 

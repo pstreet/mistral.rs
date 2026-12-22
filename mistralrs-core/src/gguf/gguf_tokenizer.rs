@@ -336,6 +336,14 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
             ignore_merges: false,
             normalize_nfc: true,
         },
+        // Qwen4 keeps the Qwen3.5 vocabulary and split regex; its tokenizer.json
+        // (Qwen/Qwen4-35B-A3B tokenizer-compat/) has no normalizer and ignores merges.
+        "qwen4" => BpePreTokenizerSpec {
+            kind: BpePreTokenizerKind::Qwen2,
+            regexes: &[QWEN35_REGEX],
+            ignore_merges: true,
+            normalize_nfc: false,
+        },
         "gpt-2" | "phi-2" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Gpt2,
             regexes: &[GPT2_REGEX],
@@ -1141,6 +1149,7 @@ mod tests {
             ("dbrx", BpePreTokenizerKind::Dbrx, false, false, 1),
             ("qwen2", BpePreTokenizerKind::Qwen2, false, false, 1),
             ("qwen35", BpePreTokenizerKind::Qwen2, false, true, 1),
+            ("qwen4", BpePreTokenizerKind::Qwen2, true, false, 1),
             ("gpt-2", BpePreTokenizerKind::Gpt2, false, false, 1),
             ("phi-2", BpePreTokenizerKind::Gpt2, false, false, 1),
             ("starcoder", BpePreTokenizerKind::Starcoder, false, false, 2),

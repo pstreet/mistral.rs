@@ -1,13 +1,27 @@
 use crate::attention::AttentionMask;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use candle_core::{Result, Tensor, D};
+use candle_core::{Device, Result, Tensor, D};
 
 use crate::{
     get_mut_arcmutex,
     pipeline::{CacheManagerMixin, MetadataMixin},
     sequence::Sequence,
 };
+
+static NO_KV_OFFLOAD: AtomicBool = AtomicBool::new(false);
+
+/// `--no-kv-offload`: K and V caches stay in RAM whatever the layer's device, and attention
+/// runs on the CPU next to them; only the query and the attention output cross the bus. The
+/// device pool of PagedAttention does not apply, so it is off with this.
+pub fn set_no_kv_offload(on: bool) {
+    NO_KV_OFFLOAD.store(on, Ordering::Relaxed);
+}
+
+pub fn no_kv_offload() -> bool {
+    NO_KV_OFFLOAD.load(Ordering::Relaxed)
+}
 
 mod full_cache;
 mod hybrid_cache;
@@ -150,6 +164,9 @@ impl KvCache {
     }
 
     pub fn append(&mut self, k: &Tensor, v: &Tensor) -> Result<(Tensor, Tensor)> {
+        if no_kv_offload() && !k.device().is_cpu() {
+            return self.append(&k.to_device(&Device::Cpu)?, &v.to_device(&Device::Cpu)?);
+        }
         // Metal fast-path: fuse the K and V slice_set calls into one kernel.
         // Skip if inputs aren't already contiguous; the slow path will fix that.
         #[cfg(feature = "metal")]

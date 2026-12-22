@@ -27,7 +27,8 @@ use crate::{
     utils::{progress::NiceProgressBar, unvarbuilder::UnVarBuilder},
 };
 
-serde_default_fn!(bool, word_emb_default, false);
+// transformers ties Gemma 2 embeddings by default; checkpoints ship no lm_head.
+serde_default_fn!(bool, word_emb_default, true);
 
 fn layers_support_packed_prefill(
     head_dim: usize,

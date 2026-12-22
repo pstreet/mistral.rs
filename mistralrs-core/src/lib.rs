@@ -154,6 +154,7 @@ mod gguf;
 #[cfg(feature = "rocm")]
 mod hip_plugin;
 mod host_alloc;
+mod host_embedding;
 mod kernel_decl;
 pub mod layers;
 mod layers_masker;
@@ -163,6 +164,9 @@ mod mla;
 pub mod model_metadata;
 mod models;
 mod paged_attention;
+pub use host_embedding::set_cpu_embeddings;
+pub use kv_cache::{no_kv_offload, set_no_kv_offload};
+pub use moe::{cpu_moe_layers, set_cpu_moe_layers, set_expert_hot_cache_bytes, CPU_MOE_ALL_LAYERS};
 mod perf_flags;
 mod pipeline;
 pub use pipeline::set_override_prefill_chunk_size;

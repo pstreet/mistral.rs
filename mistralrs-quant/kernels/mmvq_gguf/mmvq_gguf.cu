@@ -20,6 +20,28 @@
 #define MMVQ_ROWS_PER_BLOCK_SINGLE_COL_FUSED_QKV 2
 #define MMVQ_FUSED_QKV_PACKED_MIN_ROW_RATIO 2
 
+// Single-column Q4_K runs on 2 warps on RDNA3 discrete GPUs (MMVQ_RDNA3, set
+// by build.rs for gfx110x), one row per block except for the fused GLU, whose
+// two matrices already double the loads in flight. A row of K = 5120 has 20
+// superblocks: 8 warps cover 16 per pass and leave 3/4 of the lanes idle in the
+// second one. gfx1102, GB/s from DRAM, v_dot4 included: 5120x5120 177 -> 248,
+// 13824x5120 235 -> 262, GLU 5120x13824 219 -> 268. Q6_K is at the DRAM
+// ceiling already.
+#define MMVQ_NARROW_q4_0 0
+#define MMVQ_NARROW_q4_1 0
+#define MMVQ_NARROW_q5_0 0
+#define MMVQ_NARROW_q5_1 0
+#define MMVQ_NARROW_q8_0 0
+#define MMVQ_NARROW_q2_k 0
+#define MMVQ_NARROW_q3_k 0
+#if defined(MMVQ_RDNA3)
+#define MMVQ_NARROW_q4_k 1
+#else
+#define MMVQ_NARROW_q4_k 0
+#endif
+#define MMVQ_NARROW_q5_k 0
+#define MMVQ_NARROW_q6_k 0
+
 // Matches candle's MATRIX_ROW_PADDING.
 #define MATRIX_ROW_PADDING 512
 
@@ -685,20 +707,23 @@ vec_dot_q6_K_q8_1(const void *__restrict__ vbq,
 
 // Core mat-vec-q template.
 
-static constexpr __device__ int mmvq_nwarps_plain_for(int ncols_dst) {
+static constexpr __device__ int mmvq_nwarps_plain_for(int ncols_dst, bool narrow) {
   if (ncols_dst == 1) {
-    return MMVQ_NWARPS_SINGLE_COL_PLAIN;
+    return narrow ? 2 : MMVQ_NWARPS_SINGLE_COL_PLAIN;
   }
   return (ncols_dst <= 4) ? 4 : 2;
 }
 
-static constexpr __device__ int mmvq_rows_per_cuda_block_plain_for(int ncols_dst) {
-  return (ncols_dst == 1) ? MMVQ_ROWS_PER_BLOCK_SINGLE_COL_PLAIN : 2;
+static constexpr __device__ int mmvq_rows_per_cuda_block_plain_for(int ncols_dst, bool narrow) {
+  if (ncols_dst == 1) {
+    return narrow ? 1 : MMVQ_ROWS_PER_BLOCK_SINGLE_COL_PLAIN;
+  }
+  return 2;
 }
 
-static constexpr __device__ int mmvq_nwarps_fused_glu_for(int ncols_dst) {
+static constexpr __device__ int mmvq_nwarps_fused_glu_for(int ncols_dst, bool narrow) {
   if (ncols_dst == 1) {
-    return MMVQ_NWARPS_SINGLE_COL_FUSED_GLU;
+    return narrow ? 2 : MMVQ_NWARPS_SINGLE_COL_FUSED_GLU;
   }
   return 2;
 }
@@ -710,32 +735,37 @@ static constexpr __device__ int mmvq_rows_per_cuda_block_fused_glu_for(int ncols
   return (ncols_dst <= 4) ? 1 : 2;
 }
 
-static constexpr __device__ int mmvq_nwarps_fused_qkv_for(int ncols_dst) {
+static constexpr __device__ int mmvq_nwarps_fused_qkv_for(int ncols_dst, bool narrow) {
   if (ncols_dst == 1) {
-    return MMVQ_NWARPS_SINGLE_COL_FUSED_QKV;
+    return narrow ? 2 : MMVQ_NWARPS_SINGLE_COL_FUSED_QKV;
   }
   return (ncols_dst <= 4) ? 4 : 2;
 }
 
-static constexpr __device__ int mmvq_rows_per_cuda_block_fused_qkv_for(int ncols_dst) {
-  return (ncols_dst == 1) ? MMVQ_ROWS_PER_BLOCK_SINGLE_COL_FUSED_QKV : 2;
+static constexpr __device__ int mmvq_rows_per_cuda_block_fused_qkv_for(int ncols_dst, bool narrow) {
+  if (ncols_dst == 1) {
+    return narrow ? 1 : MMVQ_ROWS_PER_BLOCK_SINGLE_COL_FUSED_QKV;
+  }
+  return 2;
 }
 
 template <typename dst_t, int qk, int qi, typename block_q_t, int vdr,
-          vec_dot_q_cuda_t vec_dot_q_cuda, int ncols_dst, int force_nw = 0>
+          vec_dot_q_cuda_t vec_dot_q_cuda, int ncols_dst, int force_nw = 0,
+          bool narrow = false>
 static __device__ void
 mmvq_core_impl(const void *__restrict__ vx, const block_q8_1 *__restrict__ y,
                dst_t *__restrict__ dst, const int ncols_x, const int nrows_x,
                const int stride_col_y, const int stride_col_dst) {
 
   constexpr int nwarps =
-      force_nw ? force_nw : mmvq_nwarps_plain_for(ncols_dst);
-  constexpr int rows_per_cuda_block = mmvq_rows_per_cuda_block_plain_for(ncols_dst);
+      force_nw ? force_nw : mmvq_nwarps_plain_for(ncols_dst, narrow);
+  constexpr int rows_per_cuda_block =
+      mmvq_rows_per_cuda_block_plain_for(ncols_dst, narrow);
 
   const int tid = WARP_SIZE * threadIdx.y + threadIdx.x;
   const int row0 = rows_per_cuda_block * blockIdx.x;
   const int blocks_per_row_x = ncols_x / qk;
-  constexpr int blocks_per_iter = vdr * nwarps * WARP_SIZE / qi;
+  const int blocks_per_iter = vdr * nwarps * WARP_SIZE / qi;
 
   // Partial sums.
   float tmp[ncols_dst][rows_per_cuda_block] = {{0.0f}};
@@ -793,20 +823,21 @@ mmvq_core_impl(const void *__restrict__ vx, const block_q8_1 *__restrict__ y,
 }
 
 template <typename dst_t, int qk, int qi, typename block_q_t, int vdr,
-          vec_dot_q_cuda_t vec_dot_q_cuda, int ncols_dst>
+          vec_dot_q_cuda_t vec_dot_q_cuda, int ncols_dst,
+          bool narrow = false>
 static __device__ void mmvq_core_fused_glu_impl(
     const void *__restrict__ vx_gate, const void *__restrict__ vx_up,
     const block_q8_1 *__restrict__ y, dst_t *__restrict__ dst,
     const int ncols_x, const int nrows_x, const int stride_col_y,
     const int stride_col_dst, const int activation) {
 
-  constexpr int nwarps = mmvq_nwarps_fused_glu_for(ncols_dst);
+  constexpr int nwarps = mmvq_nwarps_fused_glu_for(ncols_dst, narrow);
   constexpr int rows_per_cuda_block = mmvq_rows_per_cuda_block_fused_glu_for(ncols_dst);
 
   const int tid = WARP_SIZE * threadIdx.y + threadIdx.x;
   const int row0 = rows_per_cuda_block * blockIdx.x;
   const int blocks_per_row_x = ncols_x / qk;
-  constexpr int blocks_per_iter = vdr * nwarps * WARP_SIZE / qi;
+  const int blocks_per_iter = vdr * nwarps * WARP_SIZE / qi;
 
   float tmp_gate[ncols_dst][rows_per_cuda_block] = {{0.0f}};
   float tmp_up[ncols_dst][rows_per_cuda_block] = {{0.0f}};
@@ -874,7 +905,8 @@ static __device__ void mmvq_core_fused_glu_impl(
 }
 
 template <typename dst_t, int qk, int qi, typename block_q_t, int vdr,
-          vec_dot_q_cuda_t vec_dot_q_cuda, int ncols_dst>
+          vec_dot_q_cuda_t vec_dot_q_cuda, int ncols_dst,
+          bool narrow = false>
 static __device__ void mmvq_core_fused_qkv_impl(
     const void *__restrict__ vx_q, const void *__restrict__ vx_k,
     const void *__restrict__ vx_v, const block_q8_1 *__restrict__ y,
@@ -882,8 +914,9 @@ static __device__ void mmvq_core_fused_qkv_impl(
     dst_t *__restrict__ v_dst, const int ncols_x, const int nrows_q,
     const int nrows_k, const int nrows_v, const int stride_col_y) {
 
-  constexpr int nwarps = mmvq_nwarps_fused_qkv_for(ncols_dst);
-  constexpr int rows_per_cuda_block = mmvq_rows_per_cuda_block_fused_qkv_for(ncols_dst);
+  constexpr int nwarps = mmvq_nwarps_fused_qkv_for(ncols_dst, narrow);
+  constexpr int rows_per_cuda_block =
+      mmvq_rows_per_cuda_block_fused_qkv_for(ncols_dst, narrow);
 
   const void *vx;
   dst_t *dst;
@@ -933,7 +966,7 @@ static __device__ void mmvq_core_fused_qkv_impl(
   }
 
   const int blocks_per_row_x = ncols_x / qk;
-  constexpr int blocks_per_iter = vdr * nwarps * WARP_SIZE / qi;
+  const int blocks_per_iter = vdr * nwarps * WARP_SIZE / qi;
 
   float tmp[ncols_dst][rows_per_cuda_block] = {{0.0f}};
 
@@ -1003,27 +1036,30 @@ static __device__ void mmvq_core_fused_qkv_impl(
 #define MMVQ_PLAIN_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot,     \
                          dst_tag, dst_c_type, ncols)                           \
   extern "C" __global__ void __launch_bounds__(                                \
-      mmvq_nwarps_plain_for(ncols) * WARP_SIZE, 1)                             \
+      mmvq_nwarps_plain_for(ncols, MMVQ_NARROW_##tag) * WARP_SIZE, 1)          \
       mmvq_gguf_##tag##_##dst_tag##_plain_cuda##ncols(                         \
           const void *__restrict__ vx, const void *__restrict__ vy,            \
           dst_c_type *__restrict__ dst, const int ncols_x, const int nrows_x,  \
           const int stride_col_y, const int stride_col_dst) {                  \
     mmvq_core_impl<dst_c_type, qk_val, qi_val, block_q_t, vdr_val, vec_dot,    \
-                   ncols>(vx, (const block_q8_1 *)vy, dst, ncols_x, nrows_x,   \
-                          stride_col_y, stride_col_dst);                       \
+                   ncols, 0,                                                   \
+                   MMVQ_NARROW_##tag>(                                         \
+        vx, (const block_q8_1 *)vy, dst, ncols_x, nrows_x,                     \
+        stride_col_y, stride_col_dst);                                         \
   }
 
 #define MMVQ_FUSED_GLU_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, \
                              dst_tag, dst_c_type, ncols)                       \
   extern "C" __global__ void __launch_bounds__(                                \
-      mmvq_nwarps_fused_glu_for(ncols) * WARP_SIZE, 1)                         \
+      mmvq_nwarps_fused_glu_for(ncols, MMVQ_NARROW_##tag) * WARP_SIZE, 1)      \
       mmvq_gguf_##tag##_##dst_tag##_fused_glu_cuda##ncols(                     \
           const void *__restrict__ vx_gate, const void *__restrict__ vx_up,    \
           const void *__restrict__ vy, dst_c_type *__restrict__ dst,           \
           const int ncols_x, const int nrows_x, const int stride_col_y,        \
           const int stride_col_dst, const int activation) {                    \
     mmvq_core_fused_glu_impl<dst_c_type, qk_val, qi_val, block_q_t, vdr_val,   \
-                             vec_dot, ncols>(                                  \
+                             vec_dot, ncols,                                   \
+                             MMVQ_NARROW_##tag>(                               \
         vx_gate, vx_up, (const block_q8_1 *)vy, dst, ncols_x, nrows_x,         \
         stride_col_y, stride_col_dst, activation);                             \
   }
@@ -1031,7 +1067,7 @@ static __device__ void mmvq_core_fused_qkv_impl(
 #define MMVQ_FUSED_QKV_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, \
                              dst_tag, dst_c_type, ncols)                       \
   extern "C" __global__ void __launch_bounds__(                                \
-      mmvq_nwarps_fused_qkv_for(ncols) * WARP_SIZE, 1)                         \
+      mmvq_nwarps_fused_qkv_for(ncols, MMVQ_NARROW_##tag) * WARP_SIZE, 1)      \
       mmvq_gguf_##tag##_##dst_tag##_fused_qkv_cuda##ncols(                     \
           const void *__restrict__ vx_q, const void *__restrict__ vx_k,        \
           const void *__restrict__ vx_v, const void *__restrict__ vy,          \
@@ -1040,7 +1076,8 @@ static __device__ void mmvq_core_fused_qkv_impl(
           const int nrows_q, const int nrows_k, const int nrows_v,             \
           const int stride_col_y) {                                            \
     mmvq_core_fused_qkv_impl<dst_c_type, qk_val, qi_val, block_q_t, vdr_val,   \
-                             vec_dot, ncols>(                                  \
+                             vec_dot, ncols,                                   \
+                             MMVQ_NARROW_##tag>(                               \
         vx_q, vx_k, vx_v, (const block_q8_1 *)vy, q_dst, k_dst, v_dst,         \
         ncols_x, nrows_q, nrows_k, nrows_v, stride_col_y);                     \
   }
@@ -1352,12 +1389,14 @@ mmvq_gguf_quantize_q8_1_f32(const float *__restrict__ x, void *__restrict__ vy,
       const void *vx, const void *vy, void *dst, int ncols_x, int nrows_x,     \
       int stride_col_y, int stride_col_dst, int b_size, void *stream) {        \
     const unsigned int rows_per_block =                                        \
-        (b_size <= 1) ? MMVQ_ROWS_PER_BLOCK_SINGLE_COL_PLAIN : 2;             \
+        b_size > 1          ? 2                                                \
+        : MMVQ_NARROW_##tag ? 1                                                \
+                            : MMVQ_ROWS_PER_BLOCK_SINGLE_COL_PLAIN;            \
     const unsigned int nblocks =                                               \
         (unsigned int)((nrows_x + rows_per_block - 1) / rows_per_block);       \
     unsigned int nwarps;                                                       \
     if (b_size == 1) {                                                         \
-      nwarps = MMVQ_NWARPS_SINGLE_COL_PLAIN;                                   \
+      nwarps = MMVQ_NARROW_##tag ? 2 : MMVQ_NWARPS_SINGLE_COL_PLAIN;           \
     } else if (b_size <= 4) {                                                  \
       nwarps = 4;                                                              \
     } else {                                                                   \
@@ -1424,7 +1463,7 @@ mmvq_gguf_quantize_q8_1_f32(const float *__restrict__ x, void *__restrict__ vy,
         (unsigned int)((nrows_x + rows_per_block - 1) / rows_per_block);       \
     unsigned int nwarps;                                                       \
     if (b_size == 1) {                                                         \
-      nwarps = MMVQ_NWARPS_SINGLE_COL_FUSED_GLU;                               \
+      nwarps = MMVQ_NARROW_##tag ? 2 : MMVQ_NWARPS_SINGLE_COL_FUSED_GLU;       \
     } else {                                                                   \
       nwarps = 2;                                                              \
     }                                                                          \
@@ -1483,7 +1522,9 @@ mmvq_gguf_quantize_q8_1_f32(const float *__restrict__ x, void *__restrict__ vy,
       void *q_dst, void *k_dst, void *v_dst, int ncols_x, int nrows_q,         \
       int nrows_k, int nrows_v, int stride_col_y, int b_size, void *stream) {  \
     const unsigned int rows_per_block =                                        \
-        (b_size <= 1) ? MMVQ_ROWS_PER_BLOCK_SINGLE_COL_FUSED_QKV : 2;         \
+        b_size > 1          ? 2                                                \
+        : MMVQ_NARROW_##tag ? 1                                                \
+                            : MMVQ_ROWS_PER_BLOCK_SINGLE_COL_FUSED_QKV;        \
     int max_nrows = nrows_q > nrows_k ? nrows_q : nrows_k;                     \
     max_nrows = max_nrows > nrows_v ? max_nrows : nrows_v;                     \
     int min_nrows = nrows_q < nrows_k ? nrows_q : nrows_k;                     \
@@ -1501,7 +1542,7 @@ mmvq_gguf_quantize_q8_1_f32(const float *__restrict__ x, void *__restrict__ vy,
         : (unsigned int)((max_nrows + rows_per_block - 1) / rows_per_block);   \
     unsigned int nwarps;                                                       \
     if (b_size == 1) {                                                         \
-      nwarps = MMVQ_NWARPS_SINGLE_COL_FUSED_QKV;                               \
+      nwarps = MMVQ_NARROW_##tag ? 2 : MMVQ_NWARPS_SINGLE_COL_FUSED_QKV;       \
     } else if (b_size <= 4) {                                                  \
       nwarps = 4;                                                              \
     } else {                                                                   \

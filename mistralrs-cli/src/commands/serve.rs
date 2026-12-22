@@ -1078,6 +1078,21 @@ pub(crate) async fn apply_quant_resolution(
     if let Some(path) = device_options(model_type).hf_cache.clone() {
         mistralrs_core::set_hf_cache_path(path);
     }
+    if device_options(model_type).cpu_embeddings {
+        mistralrs_core::set_cpu_embeddings(true);
+    }
+    let device = device_options(model_type);
+    if device.cpu_moe {
+        mistralrs_core::set_cpu_moe_layers(mistralrs_core::CPU_MOE_ALL_LAYERS);
+    } else if let Some(layers) = device.n_cpu_moe {
+        mistralrs_core::set_cpu_moe_layers(layers);
+    }
+    if let Some(mb) = device.moe_hot_cache_mb {
+        mistralrs_core::set_expert_hot_cache_bytes(mb << 20);
+    }
+    if device.no_kv_offload {
+        mistralrs_core::set_no_kv_offload(true);
+    }
     if let Some(format) = model_format_mut(model_type) {
         format.normalize()?;
     }

@@ -306,8 +306,10 @@ pub(crate) fn submit_forward_lookahead<P: Pipeline + ?Sized>(
     let Some(launch) = result.cuda_decode.as_ref() else {
         return Ok(Err(result));
     };
+    // A device-resident token cannot feed embeddings looked up on the host.
     if launch.real_batch() != seqs.len()
         || !sampling::can_launch_one_token_lookahead(seqs, pipeline.get_metadata().max_seq_len)
+        || crate::host_embedding::any_live()
     {
         return Ok(Err(result));
     }
@@ -423,6 +425,7 @@ pub(crate) fn submit_decode_tail<P: Pipeline + ?Sized>(
     }
 
     let launch_next = lookahead.is_enabled()
+        && !crate::host_embedding::any_live()
         && sampling::can_launch_one_token_lookahead(seqs, pipeline.get_metadata().max_seq_len)
         && tail.launch().is_some();
     let current = if launch_next {

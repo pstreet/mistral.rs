@@ -326,6 +326,9 @@ const PAGED_ATTN_ROCM_KERNELS: &[&str] = &[
 ];
 
 #[cfg(feature = "rocm")]
+include!("../build_support_hip.rs");
+
+#[cfg(feature = "rocm")]
 fn build_rocm() -> Result<()> {
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -391,7 +394,7 @@ fn build_rocm() -> Result<()> {
             .arg("-DENABLE_FP8")
             .arg("-std=c++17")
             .arg("-O3")
-            .arg("-fPIC")
+            .args((!cfg!(windows)).then_some("-fPIC"))
             .arg("-c")
             .arg("-o")
             .arg(object)
@@ -400,7 +403,16 @@ fn build_rocm() -> Result<()> {
     }
 
     let out_file = build_dir.join("libmistralrspagedattention.a");
-    let status = Command::new("ar")
+    let llvm_ar = Path::new(&root).join(format!(
+        "lib/llvm/bin/llvm-ar{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let ar = if llvm_ar.exists() {
+        llvm_ar
+    } else {
+        "ar".into()
+    };
+    let status = Command::new(ar)
         .arg("crs")
         .arg(&out_file)
         .args(&objects)
@@ -425,6 +437,7 @@ fn build_rocm() -> Result<()> {
             .args(&objects)
             .arg(format!("-L{root}/lib"))
             .arg("-lamdhip64")
+            .args(dll_exports(Path::new(&root), &objects))
             .status()?;
         anyhow::ensure!(
             status.success(),

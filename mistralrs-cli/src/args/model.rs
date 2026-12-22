@@ -13,6 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const HOME_PREFIX: &str = "~/";
 const KILOBYTE: u64 = 1_000;
 const MEGABYTE: u64 = 1_000_000;
 const GIGABYTE: u64 = 1_000_000_000;
@@ -93,6 +94,8 @@ pub struct FormatOptions {
 
 impl FormatOptions {
     pub(crate) fn normalize(&mut self) -> anyhow::Result<()> {
+        self.quantized_file = self.quantized_file.as_deref().map(expand_home_in_list);
+        self.mmproj = self.mmproj.as_deref().map(expand_home_in_list);
         let mut format = self.format;
         if self.mmproj.is_some() {
             match format {
@@ -269,6 +272,22 @@ impl ModelFormat {
             Self::Ggml => "ggml",
         }
     }
+}
+
+// Quoting a `;`-joined shard list stops the shell from expanding `~`
+fn expand_home_in_list(value: &str) -> String {
+    let home = dirs::home_dir();
+    value
+        .split(';')
+        .map(|entry| {
+            let entry = entry.trim();
+            match (entry.strip_prefix(HOME_PREFIX), &home) {
+                (Some(rest), Some(home)) => home.join(rest).to_string_lossy().into_owned(),
+                _ => entry.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 fn split_quantized_filenames(value: &str) -> anyhow::Result<Vec<&str>> {
@@ -686,6 +705,42 @@ pub struct DeviceOptions {
     #[arg(short = 'n', long, value_delimiter = ';')]
     pub device_layers: Option<Vec<String>>,
 
+    /// Keep the token embedding table in RAM (also MISTRALRS_CPU_EMBEDDINGS=1): the layers
+    /// and the head stay on the GPU, decode graphs stay on. Automatic device mapping turns it
+    /// on by itself when that is what lets every layer fit (MISTRALRS_CPU_EMBEDDINGS=0 stops it).
+    #[arg(long)]
+    #[serde(default)]
+    pub cpu_embeddings: bool,
+
+    /// Keep the routed experts of every MoE layer in RAM (also MISTRALRS_CPU_MOE=1): attention,
+    /// norms, the router and shared experts stay on the GPU; only the hidden states of each MoE
+    /// block and its top-k routing cross over.
+    #[arg(long, conflicts_with = "n_cpu_moe")]
+    #[serde(default)]
+    pub cpu_moe: bool,
+
+    /// Keep the routed experts of the last N layers in RAM (also MISTRALRS_N_CPU_MOE=N), the
+    /// first layers keep theirs on the GPU. Automatic device mapping picks the smallest N by
+    /// itself when that lets every layer fit (MISTRALRS_CPU_MOE=0 stops it).
+    #[arg(long, value_name = "N")]
+    #[serde(default)]
+    pub n_cpu_moe: Option<usize>,
+
+    /// VRAM in MB for a cache of the most-routed experts of the layers whose experts are in RAM
+    /// (also MISTRALRS_MOE_HOT_CACHE_MB): those run on the GPU from BF16 copies, the others on
+    /// the CPU. GGUF experts only, off by default. The cache is built at the first request,
+    /// after the KV cache: it takes from the runtime reserve, keep it small.
+    #[arg(long, value_name = "MB")]
+    #[serde(default)]
+    pub moe_hot_cache_mb: Option<usize>,
+
+    /// Keep the KV cache in RAM and run attention on the CPU next to it, so every weight can stay
+    /// on the GPU (llama.cpp -nkvo). Only the query and the attention output cross the bus each
+    /// layer; PagedAttention and decode graphs are off with it.
+    #[arg(long)]
+    #[serde(default)]
+    pub no_kv_offload: bool,
+
     /// Topology YAML file for device mapping
     #[arg(long)]
     pub topology: Option<PathBuf>,
@@ -750,6 +805,19 @@ mod tests {
     use clap::{CommandFactory, Parser};
 
     use super::*;
+
+    #[test]
+    fn quoted_shard_lists_expand_home() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(
+            expand_home_in_list("~/a/m-1.gguf; ~/a/m-2.gguf;rel.gguf;/abs/x.gguf"),
+            format!(
+                "{};{};rel.gguf;/abs/x.gguf",
+                home.join("a/m-1.gguf").display(),
+                home.join("a/m-2.gguf").display()
+            )
+        );
+    }
 
     #[derive(Parser)]
     struct AdapterCli {

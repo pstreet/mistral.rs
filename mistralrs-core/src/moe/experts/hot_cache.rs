@@ -9,6 +9,11 @@ use super::forward::{MoEForward, MoEForwardConfig, MoEForwardShape};
 
 const HOT_ADMISSION_USES: u32 = 2;
 
+/// MoE blocks served (at least partly) from the hot slots, for the parity test.
+#[cfg(test)]
+pub(crate) static HOT_FORWARDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 pub(super) struct HotSources {
     pub(super) gate: Arc<dyn QuantMethod>,
     pub(super) up: Arc<dyn QuantMethod>,
@@ -218,28 +223,25 @@ impl HotExpertCache {
             ids: ids_cpu,
         });
 
-        let (slot_of_pair, anchor, stacked_gate_up, stacked_down) = {
-            let mut state = shared.state.lock().unwrap();
-            state.tick += 1;
-            let tick = state.tick;
-            let mut slot_of_pair = vec![u32::MAX; n_pairs];
-            let mut anchor = None;
-            for (pair, &e) in topk_ids_host.iter().enumerate() {
-                let e = e as usize;
-                if let Some(slot) = state.slot_of_expert[e] {
-                    slot_of_pair[pair] = slot;
-                    state.last_used[slot as usize] = tick;
-                    if anchor.is_none() {
-                        anchor = Some(slot);
-                    }
+        // Held until the hot matmuls are enqueued: the fill worker evicts and rewrites slots in
+        // place on the same device stream, under this lock. Released earlier, an eviction could
+        // enqueue its write before this step's matmul, which would then read another expert's
+        // weights for a pair mapped to that slot.
+        let mut state = shared.state.lock().unwrap();
+        state.tick += 1;
+        let tick = state.tick;
+        let mut slot_of_pair = vec![u32::MAX; n_pairs];
+        let mut anchor = None;
+        for (pair, &e) in topk_ids_host.iter().enumerate() {
+            let e = e as usize;
+            if let Some(slot) = state.slot_of_expert[e] {
+                slot_of_pair[pair] = slot;
+                state.last_used[slot as usize] = tick;
+                if anchor.is_none() {
+                    anchor = Some(slot);
                 }
             }
-            // Arc bumps: the matmuls below run outside the lock. The fill
-            // worker writes slots in place on the device stream; a slot being
-            // written is Filling, so its rows carry zero weight this step.
-            let (gu, dn) = (state.stacked_gate_up.clone(), state.stacked_down.clone());
-            (slot_of_pair, anchor, gu, dn)
-        };
+        }
         // No filled slot means nothing to serve from VRAM this step.
         if anchor.is_none() {
             return Ok(None);
@@ -287,15 +289,20 @@ impl HotExpertCache {
             .to_dtype(DType::BF16)?
             .index_select(&idx_t, 0)?
             .reshape((shared.slots, max_m, hidden))?;
-        let gate_up_t = stacked_gate_up.transpose(1, 2)?; // [slots, h, 2i] view
-        let down_t = stacked_down.transpose(1, 2)?; // [slots, inter, h] view
+        let gate_up_t = state.stacked_gate_up.transpose(1, 2)?; // [slots, h, 2i] view
+        let down_t = state.stacked_down.transpose(1, 2)?; // [slots, inter, h] view
         let gu_out = xs_rows.matmul(&gate_up_t)?; // [slots, max_m, 2i]
         let gate = gu_out.narrow(2, 0, inter)?;
         let up = gu_out.narrow(2, inter, inter)?;
         let down_in = (up * gate.apply(&f.config.act)?)?; // [slots, max_m, inter]
         let hot_out = down_in.matmul(&down_t)?; // [slots, max_m, hidden]
         let w_t = Tensor::from_vec(pair_w, (rows, 1), &dev_t)?.to_dtype(f.xs.dtype())?;
-        let hot_rows = hot_out.reshape((rows, hidden))?.broadcast_mul(&w_t)?;
+        // The slots are BF16 whatever the model dtype.
+        let hot_rows = hot_out
+            .reshape((rows, hidden))?
+            .to_dtype(f.xs.dtype())?
+            .broadcast_mul(&w_t)?;
+        drop(state);
 
         // Cold path: CPU gather for the pairs whose experts are not cached.
         let (all_idx, all_rows) = if cold_pairs.is_empty() {
@@ -351,6 +358,8 @@ impl HotExpertCache {
         };
         let ys = Tensor::zeros((tokens, hidden), f.xs.dtype(), &dev_t)?
             .index_add(&all_idx, &all_rows, 0)?;
+        #[cfg(test)]
+        HOT_FORWARDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Some(ys))
     }
 

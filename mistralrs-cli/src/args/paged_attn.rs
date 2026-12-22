@@ -26,7 +26,7 @@ pub struct PagedAttentionOptions {
 
     /// Allocate KV cache for this context length (total tokens the KV pool can hold).
     /// Overrides the model's native `max_seq_len` from GGUF metadata.
-    #[arg(long = "pa-context-len")]
+    #[arg(long = "pa-context-len", value_parser = super::model::parse_positive_usize)]
     pub context_len: Option<usize>,
 
     /// Alias for `context_len` — matches the GGUF `max_seq_len` field name.

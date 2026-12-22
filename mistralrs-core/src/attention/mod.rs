@@ -266,6 +266,17 @@ impl Sdpa {
         flash_params: Option<&FlashParams>,
         sdpa_params: &SdpaParams,
     ) -> Result<Tensor> {
+        // --no-kv-offload: the cache is in RAM, so attend there and send back only the output.
+        if k.device().is_cpu() && !q.device().is_cpu() {
+            let mask = match mask {
+                AttentionMask::Custom(t) => AttentionMask::Custom(t.to_device(&Device::Cpu)?),
+                other => other.clone(),
+            };
+            let q_cpu = q.to_device(&Device::Cpu)?;
+            return self
+                .run_attention(&q_cpu, k, v, &mask, flash_params, sdpa_params)?
+                .to_device(q.device());
+        }
         if flash_params.is_some_and(|params| params.packed)
             && (!matches!(mask, AttentionMask::CausalFlash)
                 || !flash_params.is_some_and(|params| params.causal)
@@ -321,10 +332,9 @@ impl Sdpa {
             // CK kernels are hipcc-built; the launcher is Storage::Hip-
             // shaped (the AMD role's storage in every rocm build). The
             // NVIDIA role never reaches these binaries (is_hip() is false
-            // there). flash-attn is role-agnostic: it fires on the hip role
-            // in every build shape when the feature is compiled in, and
-            // no role gets flash attention when it is absent.
-            if crate::using_flash_attn()
+            // there). They fire on the hip role whenever build.rs compiled
+            // them for the target arch (see `ck_flash_attn_enabled`).
+            if crate::rocm::ck_flash_attn_enabled()
                 && q.device().is_hip()
                 && q.dtype() == DType::BF16
                 && k.dtype() == DType::BF16
@@ -338,9 +348,15 @@ impl Sdpa {
                 // while naive_sdpa's ATTENTION_SCORE_CLAMP is on scaled scores. Convert:
                 // clamp_scaled = 10.0  =>  clamp_raw = 10.0 / softmax_scale.
                 // When the model has its own softcap (Gemma), pass it through as-is.
+                // Without either, 0 selects the uncapped kernels, as naive_sdpa
+                // only clamps on opt-in.
                 let softcap = sdpa_params.softcap.map(|x| x as f32).unwrap_or_else(|| {
-                    (crate::attention::backends::naive::ATTENTION_SCORE_CLAMP as f32)
-                        / sdpa_params.softmax_scale
+                    if crate::attention::backends::naive::score_clamp_enabled() {
+                        (crate::attention::backends::naive::ATTENTION_SCORE_CLAMP as f32)
+                            / sdpa_params.softmax_scale
+                    } else {
+                        0.0
+                    }
                 });
                 if let Some(out) = crate::rocm::ck_flash_attn(
                     q,
@@ -690,7 +706,20 @@ impl Sdpa {
                 candle_core::bail!("`cuda` feature is not enabled")
             }
         } else {
-            naive_sdpa(q, &k, &v, mask, sdpa_params)
+            // naive_sdpa has no causal flag: a causal request without a mask (CausalFlash when
+            // no flash kernel ran, e.g. a ROCm prefix-cache prefill without CK) needs one here.
+            let causal_mask = match mask {
+                None if causal && seq_len > 1 => eager_attention_mask(
+                    seq_len,
+                    k.dim(2)?,
+                    true,
+                    sdpa_params.sliding_window,
+                    q.dtype(),
+                    q.device(),
+                )?,
+                _ => None,
+            };
+            naive_sdpa(q, &k, &v, mask.or(causal_mask.as_ref()), sdpa_params)
         }
     }
 }
@@ -779,6 +808,82 @@ mod tests {
 
         assert_eq!(out.shape().dims(), &[b, h, q_len, d]);
         assert_close(&out, &expected)
+    }
+
+    // A prefix-cache prefill without a flash kernel (ROCm without CK) reaches naive_sdpa as a
+    // causal request with no mask tensor: the queries must still not see later keys.
+    #[test]
+    fn a_causal_request_without_a_mask_hides_later_keys_on_the_eager_path() -> CandleResult<()> {
+        let (b, h, q_len, kv_len, d) = (1, 2, 3, 5, 4);
+        let values = |len: usize, div: f32| -> CandleResult<Tensor> {
+            let n = b * h * len * d;
+            Tensor::from_vec(
+                (0..n).map(|x| (x % 7) as f32 / div).collect::<Vec<_>>(),
+                (b, h, len, d),
+                &Device::Cpu,
+            )
+        };
+        let (q, k, v) = (
+            values(q_len, 3.0)?,
+            values(kv_len, 5.0)?,
+            values(kv_len, 2.0)?,
+        );
+        let sdpa_params = SdpaParams {
+            n_kv_groups: 1,
+            softcap: None,
+            softmax_scale: 1.0,
+            sliding_window: None,
+            sinks: None,
+        };
+
+        let out = Sdpa.run_attention_noflash(&q, &k, &v, None, &sdpa_params, true)?;
+        // Bottom-right aligned: query i sits at position kv_len - q_len + i.
+        let mask = eager_attention_mask(q_len, kv_len, true, None, DType::F32, &Device::Cpu)?;
+        let expected = Sdpa.run_attention_noflash(&q, &k, &v, mask.as_ref(), &sdpa_params, true)?;
+
+        assert_close(&out, &expected)
+    }
+
+    // Logits 64 + 0.25 i sit between BF16 steps (0.5 near 64): a BF16 score would round them
+    // by 0.25 and move the weighted mean of v by about 3%.
+    #[test]
+    fn bf16_scores_keep_f32_precision_on_the_eager_path() -> CandleResult<()> {
+        let n = 8;
+        let q = Tensor::new(&[8f32, 1.0], &Device::Cpu)?.reshape((1, 1, 1, 2))?;
+        let k = (0..n)
+            .flat_map(|i| [8.0, 0.25 * i as f32])
+            .collect::<Vec<_>>();
+        let k = Tensor::from_vec(k, (1, 1, n, 2), &Device::Cpu)?;
+        let v = (0..n).flat_map(|i| [i as f32, 1.0]).collect::<Vec<_>>();
+        let v = Tensor::from_vec(v, (1, 1, n, 2), &Device::Cpu)?;
+        let sdpa_params = SdpaParams {
+            n_kv_groups: 1,
+            softcap: None,
+            softmax_scale: 1.0,
+            sliding_window: None,
+            sinks: None,
+        };
+
+        let bf16 = |t: &Tensor| t.to_dtype(DType::BF16);
+        let out = Sdpa.run_attention_noflash(
+            &bf16(&q)?,
+            &bf16(&k)?,
+            &bf16(&v)?,
+            None,
+            &sdpa_params,
+            false,
+        )?;
+        let expected = Sdpa.run_attention_noflash(&q, &k, &v, None, &sdpa_params, false)?;
+
+        let out = out.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let expected = expected.flatten_all()?.to_vec1::<f32>()?;
+        for (got, want) in out.iter().zip(&expected) {
+            assert!(
+                (got - want).abs() / (1.0 + want.abs()) < 1e-2,
+                "{got} != {want}"
+            );
+        }
+        Ok(())
     }
 
     #[cfg(any(

@@ -1033,6 +1033,34 @@ fn bind_named(
     }
 }
 
+/// Binds consecutive slices of a fused tensor along `dim` to their own names; the slice sizes
+/// must add up to `size`.
+pub(super) fn bind_slices(
+    bindings: &mut GgufBindingMap,
+    source: &str,
+    dim: usize,
+    size: usize,
+    parts: impl IntoIterator<Item = (String, usize)>,
+) -> Result<()> {
+    let parts = parts.into_iter().collect::<Vec<_>>();
+    let expected = parts
+        .iter()
+        .try_fold(0usize, |total, (_, len)| total.checked_add(*len))
+        .with_context(|| format!("fused tensor `{source}` split size overflow"))?;
+    if size != expected {
+        bail!("fused tensor `{source}` has size {size} along dim {dim}, expected {expected}");
+    }
+    let mut start = 0;
+    for (target, len) in parts {
+        bindings.insert(
+            target,
+            GgufTensorBinding::tensor(source).slice(dim, start, len),
+        );
+        start += len;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

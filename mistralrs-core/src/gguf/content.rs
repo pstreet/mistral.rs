@@ -118,6 +118,8 @@ impl<'a, R: std::io::Seek + std::io::Read> Content<'a, R> {
                     .get("split.count")
                     .map(|val| val.to_u64().unwrap())
             })
+            // `gguf-split --merge` leaves 0 in the single file it writes.
+            .filter(|&n| n != 0)
             .fold(Vec::new(), |mut accum, x| {
                 if !accum.contains(&x) {
                     accum.push(x);

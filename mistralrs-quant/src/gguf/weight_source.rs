@@ -14,7 +14,7 @@ use crate::{
 };
 
 const DIRECT_GGUF_DTYPES: &str =
-    "F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, and Q2_K through Q8_K";
+    "F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q2_K through Q8_K, and the i-quants \n     IQ1_S through IQ4_XS";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum GgufTensorBinding {
@@ -372,7 +372,9 @@ impl GgufWeightSource {
 
     pub fn sharded_var_builder(self: &Arc<Self>, device: Device) -> ShardedVarBuilder {
         let backend = GgufTensorBackend::new(self.clone());
-        ShardedSafeTensors::wrap(backend, self.dtype, device).with_weight_source(self.clone())
+        ShardedSafeTensors::wrap(backend, self.dtype, device)
+            .with_weight_source(self.clone())
+            .with_raw_gguf(self.archive.clone())
     }
 
     fn binding(&self, native_name: &str) -> Result<&GgufTensorBinding> {
@@ -877,6 +879,18 @@ impl QuantizedWeightSource for GgufWeightSource {
             global_factor = Some(global_factor.map_or(factor, |global| global.min(factor)));
         }
         Ok(global_factor.unwrap_or(1))
+    }
+
+    fn resident_layer_bytes(&self, dtype: DType) -> Result<Option<crate::ResidentLayerBytes>> {
+        let mut sizes = crate::ResidentLayerBytes::default();
+        for (native_name, binding) in &self.bindings {
+            let (_, bytes) = self.binding_storage(native_name, binding, dtype)?;
+            match binding.text_layer_index() {
+                Some(layer) => *sizes.layers.entry(layer).or_default() += bytes,
+                None => sizes.outside += bytes,
+            }
+        }
+        Ok(Some(sizes))
     }
 
     fn pack_factor_for(&self, key: &str, dtype: DType) -> Result<Option<usize>> {
@@ -1415,10 +1429,10 @@ mod tests {
         bytes.extend_from_slice(&2u32.to_le_bytes());
         bytes.extend_from_slice(&256u64.to_le_bytes());
         bytes.extend_from_slice(&1u64.to_le_bytes());
-        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&34u32.to_le_bytes());
         bytes.extend_from_slice(&0u64.to_le_bytes());
         bytes.resize(align(bytes.len(), 32), 0);
-        bytes.extend_from_slice(&[0; 66]);
+        bytes.extend_from_slice(&[0; 54]);
         bytes.resize(align(bytes.len(), 32), 0);
 
         let mut file = NamedTempFile::new().map_err(Error::wrap)?;
@@ -2034,10 +2048,10 @@ mod tests {
             GgufTensorBinding::tensor("unsupported.weight"),
         );
         let error = GgufWeightSource::new(archive, &bindings, DType::F32)
-            .expect_err("IQ2_XXS must be rejected before model construction")
+            .expect_err("TQ1_0 must be rejected before model construction")
             .to_string();
         assert!(error.contains("unsupported.weight"));
-        assert!(error.contains("IQ2_XXS (16)"));
+        assert!(error.contains("TQ1_0 (34)"));
         assert!(error.contains("Q2_K through Q8_K"));
         Ok(())
     }

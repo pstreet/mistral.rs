@@ -112,12 +112,20 @@ pub fn embedding_with_legacy_tied_uqff(
     legacy_lm_head_vb: Option<ShardedVarBuilder>,
     config: &Option<QuantizedConfig>,
 ) -> Result<Arc<dyn QuantMethod>> {
+    // A tied table is also the head: it stays where the head runs.
+    let tied = legacy_lm_head_vb.is_some();
     if let (Some(source), Some(lm_head_vb)) = (vb.weight_source(), legacy_lm_head_vb) {
         if use_legacy_tied_uqff_head(&vb.prefix(), &lm_head_vb.prefix(), |name| {
             source.contains(name)
         }) {
             return ReplicatedLayer::new(out_size, in_size, &None, false, lm_head_vb);
         }
+    }
+    if !tied && crate::host_embedding::enabled() && !vb.device().is_cpu() {
+        let device = vb.device().clone();
+        let table = embedding(in_size, out_size, vb.set_device(Device::Cpu), config)?;
+        tracing::info!("Token embeddings stay in RAM (--cpu-embeddings).");
+        return Ok(crate::host_embedding::wrap(table, device));
     }
     embedding(in_size, out_size, vb, config)
 }
