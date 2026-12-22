@@ -1097,7 +1097,12 @@ mod tests {
         // batch. Small-shape tests pass while these sizes NaN in serving.
         let hip = Device::new_hip(0)?;
         const K: usize = 2048;
-        let cases: [(GgmlDType, usize, usize); 4] = [
+        let cases: [(GgmlDType, usize, usize); 8] = [
+            // Qwen2.5-14B widths; the odd row count reaches a partial block.
+            (GgmlDType::Q4K, 5120, 5120),
+            (GgmlDType::Q4K, 1023, 5120),
+            (GgmlDType::Q4K, 5120, 13824),
+            (GgmlDType::Q6K, 5120, 13824),
             (GgmlDType::Q4K, 4096, 2048),
             (GgmlDType::Q4K, 2048, 2048),
             (GgmlDType::Q6K, 512, 2048),
