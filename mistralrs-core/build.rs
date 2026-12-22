@@ -123,6 +123,9 @@ fn main() {
     }
 }
 
+#[cfg(feature = "rocm")]
+include!("../build_support_hip.rs");
+
 // GDN (Gated DeltaNet) kernels built with hipcc for hybrid SSM models. Only
 // the portable recurrence/conv/gating kernels are needed; they use standard
 // warp shuffles and fp16/bf16 math, so they compile for the target GCN/CDNA/RDNA.
@@ -212,7 +215,7 @@ fn build_rocm() {
             .arg("-DUSE_ROCM")
             .arg("-std=c++17")
             .arg("-O3")
-            .arg("-fPIC")
+            .args((!cfg!(windows)).then_some("-fPIC"))
             .arg("-c")
             .arg("-o")
             .arg(&object)
@@ -286,7 +289,7 @@ fn build_rocm() {
             .arg("-DCK_TILE_FMHA_FWD_FAST_EXP2=0")
             .arg("-std=c++20")
             .arg("-O3")
-            .arg("-fPIC")
+            .args((!cfg!(windows)).then_some("-fPIC"))
             .arg("-c")
             .arg("-o")
             .arg(&object)
@@ -316,6 +319,7 @@ fn build_rocm() {
             .args(&objects)
             .arg(format!("-L{root}/lib"))
             .arg("-lamdhip64")
+            .args(dll_exports(Path::new(&root), &objects))
             .status()
             .expect("failed to run hipcc");
         if !status.success() {
@@ -323,7 +327,9 @@ fn build_rocm() {
         }
         println!("cargo:rustc-env=MISTRALRS_CORE_HIP_PLUGIN={}", so.display());
     }
-    println!("cargo:rustc-link-lib=dylib=stdc++");
+    if !cfg!(windows) {
+        println!("cargo:rustc-link-lib=dylib=stdc++");
+    }
 }
 
 #[cfg(all(feature = "cuda", not(feature = "rocm")))]

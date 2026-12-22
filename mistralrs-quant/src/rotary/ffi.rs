@@ -1,4 +1,4 @@
-use core::ffi::{c_int, c_long, c_void};
+use core::ffi::{c_int, c_void};
 
 use crate::kernel_decl::declare_kernel;
 
@@ -12,15 +12,15 @@ declare_kernel! {
         is_neox: c_int,
 
         head_size: c_int,
-        num_tokens: c_long,
+        num_tokens: i64,
         rot_dim: c_int,
         num_heads: c_int,
         num_kv_heads: c_int,
-        query_stride: c_long,
-        key_stride: c_long,
+        query_stride: i64,
+        key_stride: i64,
 
         dtype: u32,
-        stream: c_long,
+        stream: i64,
     );
 
     rotary_embedding_positions(
@@ -33,15 +33,15 @@ declare_kernel! {
         is_neox: c_int,
 
         head_size: c_int,
-        num_tokens: c_long,
+        num_tokens: i64,
         rot_dim: c_int,
         seq_len: c_int,
         num_heads: c_int,
         num_kv_heads: c_int,
-        query_stride: c_long,
-        key_stride: c_long,
+        query_stride: i64,
+        key_stride: i64,
 
         dtype: u32,
-        stream: c_long,
+        stream: i64,
     );
 }

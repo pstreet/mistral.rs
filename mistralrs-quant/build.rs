@@ -106,6 +106,9 @@ fn cuda_kernel_builder(build_dir: &std::path::Path) -> cudaforge::KernelBuilder 
 include!("src/metal_kernels/source_set.rs");
 
 #[cfg(feature = "rocm")]
+include!("../build_support_hip.rs");
+
+#[cfg(feature = "rocm")]
 fn rocm_root() -> String {
     for var in ["CANDLE_ROCM_PATH", "ROCM_HOME", "ROCM_PATH"] {
         if let Ok(p) = std::env::var(var) {
@@ -223,7 +226,12 @@ fn build_rocm() -> Result<(), String> {
             .arg("-DUSE_ROCM")
             .arg("-std=c++17")
             .arg("-O3")
-            .arg("-fPIC");
+            // MSVC hides M_SQRT2 and the like behind this macro; clang refuses -fPIC there.
+            .arg(if cfg!(windows) {
+                "-D_USE_MATH_DEFINES"
+            } else {
+                "-fPIC"
+            });
         let status = cmd.status().map_err(|e| e.to_string())?;
         if !status.success() {
             return Err(format!(
@@ -247,11 +255,12 @@ fn build_rocm() -> Result<(), String> {
     if lib.exists() {
         std::fs::remove_file(&lib).expect("remove stale libmistralrsquant.a");
     }
-    let ar = if Path::new(&rocm).join("lib/llvm/bin/llvm-ar").exists() {
-        Path::new(&rocm)
-            .join("lib/llvm/bin/llvm-ar")
-            .display()
-            .to_string()
+    let llvm_ar = Path::new(&rocm).join(format!(
+        "lib/llvm/bin/llvm-ar{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let ar = if llvm_ar.exists() {
+        llvm_ar.display().to_string()
     } else {
         "ar".to_string()
     };
@@ -288,6 +297,7 @@ fn build_rocm() -> Result<(), String> {
             cmd.arg(obj);
         }
         cmd.arg(format!("-L{}/lib", rocm)).arg("-lamdhip64");
+        cmd.args(dll_exports(Path::new(&rocm), &objects));
         let status = cmd.status().map_err(|e| e.to_string())?;
         if !status.success() {
             return Err("hipcc failed to link libmistralrsquant_hip.so".to_string());
